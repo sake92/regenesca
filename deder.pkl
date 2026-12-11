@@ -1,4 +1,4 @@
-amends "https://sake92.github.io/deder/config/v0.11.1/DederProject.pkl"
+amends "https://sake92.github.io/deder/config/v0.24.0/DederProject.pkl"
 
 local const publishRepo = if (read?("env:DEDER_PUBLISH_SNAPSHOT") == "true")
   new SonatypeSnapshotRepo { id = "sonatype" }

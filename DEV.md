@@ -4,14 +4,14 @@
 
 deder clean
 
-deder -t test
+deder exec -t test
 
-deder -t run -m hello
-deder -t run -m migration
+deder exec -t run -m helloExample
+deder exec -t run -m migrationExample
 
 
 # for local dev/test
-deder -t publishLocal
+deder exec -t publishLocal
 
 
 

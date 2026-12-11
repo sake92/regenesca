@@ -10,11 +10,11 @@
 
 | Task | Command |
 |------|---------|
-| Compile | `deder -t compile` |
-| Run tests | `deder -t test` |
-| Publish local | `deder -t publishLocal` |
-| Run hello example | `deder -t run -m hello` |
-| Run migration example | `deder -t run -m migration` |
+| Compile | `deder exec -t compile` |
+| Run tests | `deder exec -t test` |
+| Publish local | `deder exec -t publishLocal` |
+| Run hello example | `deder exec -t run -m helloExample` |
+| Run migration example | `deder exec -t run -m migrationExample` |
 | Clean | `deder clean` |
 
 ## Architecture
