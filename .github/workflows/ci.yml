@@ -33,9 +33,9 @@ jobs:
         id: version
         shell: bash
         run: |
-          versions=$(deder exec -t version --json -l error)
+          versions=$(deder exec -f json -l error -t version)
           echo "$versions"
-          version=$(jq -er '[.[]] | unique | if length == 1 then .[0] else error("Expected one version across all modules") end' <<< "$versions")
+          version=$(jq -er '[.results[]] | unique | if length == 1 then .[0] else error("Expected one version across all modules") end' <<< "$versions")
           if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-SNAPSHOT)?$ ]]; then
             echo "Expected a semantic version"
             exit 1
