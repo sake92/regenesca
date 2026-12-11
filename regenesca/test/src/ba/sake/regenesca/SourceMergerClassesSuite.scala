@@ -109,6 +109,41 @@ class VetController() extends SharafController {
     }
   }
 
+  test("should add a non-default class parameter before the first param with default") {
+    locally {
+      val original = source""" case class Pet(id: Long, age: Int = 0, tags: List[String] = Nil) """
+      val generated = source""" case class Pet(id: Long, age: Int = 0, tags: List[String] = Nil, name: String) """
+      val expected = source""" case class Pet(id: Long, name: String, age: Int = 0, tags: List[String] = Nil) """
+      val merged = sourceMerger.merge(original, generated)
+      assertEqStructure(merged, expected)
+      assertEqStructure(sourceMerger.merge(merged.parse[Source].get, generated), expected)
+    }
+    locally {
+      // multiple new params: non-default ones before defaults (in order), default ones at the end
+      val original = source""" case class Pet(id: Long, age: Int = 0) """
+      val generated = source""" case class Pet(id: Long, age: Int = 0, name: String, nick: String = "", email: String) """
+      val expected = source""" case class Pet(id: Long, name: String, email: String, age: Int = 0, nick: String = "") """
+      val merged = sourceMerger.merge(original, generated)
+      assertEqStructure(merged, expected)
+    }
+    locally {
+      // the first param loses its default while a new param is inserted
+      val original = source""" case class Pet(id: Long, age: Int = 0, size: Int = 1) """
+      val generated = source""" case class Pet(id: Long, age: Int, size: Int = 1, name: String) """
+      val expected = source""" case class Pet(id: Long, age: Int, name: String, size: Int = 1) """
+      val merged = sourceMerger.merge(original, generated)
+      assertEqStructure(merged, expected)
+    }
+    locally {
+      // all params have defaults
+      val original = source""" case class Pet(age: Int = 0) """
+      val generated = source""" case class Pet(age: Int = 0, name: String) """
+      val expected = source""" case class Pet(name: String, age: Int = 0) """
+      val merged = sourceMerger.merge(original, generated)
+      assertEqStructure(merged, expected)
+    }
+  }
+
   test("should add a class parameter list") {
     val original = source""" case class Pet(id: Option[Long]) """
     val generated = source""" case class Pet(id: Option[Long], name: String)(email: String)  """

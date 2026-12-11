@@ -191,7 +191,21 @@ class SourceMerger(
                       val prefix = if (i == 0) "" else ", "
                       Patch.addLeft(paramClause1.tokens.last, s"${prefix}${p2.syntax}")
                     }
-                    else newParams.map(p2 => Patch.addRight(paramClause1.values.last, s", ${p2.syntax}"))
+                    else {
+                      // params with defaults are usually last, so put a new non-default param
+                      // just before the first param that (after merging) has a default
+                      val firstDefaultParam = paramClause1.values.find { param1 =>
+                        overwritingParamsMap.getOrElse(param1.name.value, param1).default.isDefined
+                      }
+                      newParams.map { p2 =>
+                        firstDefaultParam match {
+                          case Some(defaultParam) if p2.default.isEmpty =>
+                            Patch.addLeft(defaultParam, s"${p2.syntax}, ")
+                          case _ =>
+                            Patch.addRight(paramClause1.values.last, s", ${p2.syntax}")
+                        }
+                      }
+                    }
                     overwriteParamPatches ++ newParamPatches
                   case None =>
                     List.empty
