@@ -18,8 +18,12 @@ class RegenescaGeneratorPrinterSuite extends BaseSuite {
         """def route = for {
           |              a <- as
           |              b <- bs(a)
-          |            } yield b""".stripMargin
+          |            } yield b
+          |""".stripMargin
       )
+      // regenerating keeps exactly one trailing newline
+      RegenescaGenerator(SourceMerger()).generate(Seq(GeneratedFileSource(file, source)))
+      assert(Files.readString(file).endsWith("yield b\n"), Files.readString(file))
     } finally {
       Files.deleteIfExists(file)
       Files.deleteIfExists(directory)

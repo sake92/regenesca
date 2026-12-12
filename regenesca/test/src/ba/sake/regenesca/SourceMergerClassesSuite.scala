@@ -121,8 +121,10 @@ class VetController() extends SharafController {
     locally {
       // multiple new params: non-default ones before defaults (in order), default ones at the end
       val original = source""" case class Pet(id: Long, age: Int = 0) """
-      val generated = source""" case class Pet(id: Long, age: Int = 0, name: String, nick: String = "", email: String) """
-      val expected = source""" case class Pet(id: Long, name: String, email: String, age: Int = 0, nick: String = "") """
+      val generated =
+        source""" case class Pet(id: Long, age: Int = 0, name: String, nick: String = "", email: String) """
+      val expected =
+        source""" case class Pet(id: Long, name: String, email: String, age: Int = 0, nick: String = "") """
       val merged = sourceMerger.merge(original, generated)
       assertEqStructure(merged, expected)
     }
@@ -142,6 +144,49 @@ class VetController() extends SharafController {
       val merged = sourceMerger.merge(original, generated)
       assertEqStructure(merged, expected)
     }
+  }
+
+  test("should move an existing param that got a default after the params without one") {
+    val original = source""" case class Order(id: Long, items: List[String], status: String, note: Option[String]) """
+    val generated =
+      source""" case class Order(id: Long, status: String, items: List[String] = Nil, note: Option[String] = None) """
+    val merged = sourceMerger.merge(original, generated)
+    assertEqStructure(merged, generated)
+    assertEqStructure(sourceMerger.merge(merged.parse[Source].get, generated), generated)
+  }
+
+  test("should match quasiquoted defs, whose token positions are relative to each tree") {
+    val params = List(param"id: Long", param"limit: Option[Int] = None")
+    val generated = source"""
+      class Client {
+        def get(..$params): String = { "get" }
+        def list(): List[String] = { Nil }
+      }
+    """
+    val original = generated.syntax.parse[Source].get
+    val merged = sourceMerger.merge(original, generated)
+    assertEqStructure(merged, original)
+  }
+
+  test("should update the signature of a def that is not overloaded, keeping its body") {
+    val original = source"""
+      class Client {
+        def list(status: Option[String], tag: Option[List[String]]): Int = { 42 }
+      }
+    """
+    val params = List(param"tag: List[String] = Nil", param"status: Option[String] = None")
+    val generated = source"""
+      class Client {
+        def list(..$params): Long = { ??? }
+      }
+    """
+    val expected = source"""
+      class Client {
+        def list(tag: List[String] = Nil, status: Option[String] = None): Long = { 42 }
+      }
+    """
+    val merged = sourceMerger.merge(original, generated)
+    assertEqStructure(merged, expected)
   }
 
   test("should add a class parameter list") {

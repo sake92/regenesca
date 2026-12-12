@@ -12,11 +12,15 @@ class RegenescaGenerator(merger: SourceMerger)(implicit dialect: Dialect) {
       if (Files.exists(filePath)) {
         val fileSource = readFileSource(filePath)
         val regeneratedFileSource = merger.merge(fileSource, generatedFileSource.source)
-        Files.writeString(filePath, regeneratedFileSource)
+        Files.writeString(filePath, withTrailingNewline(regeneratedFileSource))
       } else {
-        Files.writeString(filePath, ForComprehensionPrinter.syntax(generatedFileSource.source))
+        Files.writeString(filePath, withTrailingNewline(ForComprehensionPrinter.syntax(generatedFileSource.source)))
       }
     }
+
+  // POSIX text files end with a newline; git and many editors flag the last line otherwise
+  private def withTrailingNewline(text: String): String =
+    if (text.endsWith("\n")) text else text + "\n"
 
   private def readFileSource(filePath: Path): Source = {
     val bytes = Files.readAllBytes(filePath)

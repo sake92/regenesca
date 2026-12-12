@@ -72,6 +72,13 @@ class SourceMerger(
       d2
     }
     val overwritingDefsBySignatureMap = toUniqueMap(overwritingDefsMap, defSignatureKey, "def signatures")
+    // a def whose signature changed (e.g. a new param) is still the same def when its name is not overloaded
+    val overwritingDefsByUniqueName = overwritingDefsMap.groupBy(_.name.value).collect { case (name, List(d2)) =>
+      name -> d2
+    }
+    val originalDefNameCounts = originalStats.collect { case d1: Defn.Def => d1.name.value }.groupBy(identity).map {
+      case (name, names) => name -> names.size
+    }
     val overwritingEnumsMap = overwritingStats.collect { case e2: Defn.Enum =>
       e2.name.value -> e2
     }.toMap
@@ -140,11 +147,23 @@ class SourceMerger(
             List.empty
         }
       case d1: Defn.Def =>
-        overwritingDefsBySignatureMap.get(defSignatureKey(d1)) match {
+        val matchingDef = overwritingDefsBySignatureMap.get(defSignatureKey(d1)).orElse {
+          overwritingDefsByUniqueName
+            .get(d1.name.value)
+            .filter(_ => originalDefNameCounts.getOrElse(d1.name.value, 0) == 1)
+            .filterNot(usedOverwritingStats.contains)
+        }
+        matchingDef match {
           case Some(d2) =>
             usedOverwritingStats += d2
             if (mergeDefBodies) {
-              patchTerms(d1.tokens.last, d1.body.tokens.nonEmpty, d1.body, d2.body)
+              signaturePatches(d1, d2) match {
+                case Some(patches) =>
+                  patches ++ patchTerms(d1.tokens.last, d1.body.tokens.nonEmpty, d1.body, d2.body)
+                case None =>
+                  // the param clauses can't be paired up, so take the new signature and keep the body
+                  List(Patch.replaceTree(d1, d2.copy(body = d1.body).syntax))
+              }
             } else {
               Option.when(d1.structure != d2.structure)(Patch.replaceTree(d1, d2.syntax)).toList
             }
@@ -206,7 +225,17 @@ class SourceMerger(
                         }
                       }
                     }
-                    overwriteParamPatches ++ newParamPatches
+                    // the merged params, in the order the patches above leave them
+                    val mergedParams =
+                      paramClause1.values.map(p1 => overwritingParamsMap.getOrElse(p1.name.value, p1)) ++ newParams
+                    def defaultsLast(params: List[Term.Param]): Boolean =
+                      params.dropWhile(_.default.isEmpty).forall(_.default.isDefined)
+                    if (paramClause1.mod.isEmpty && defaultsLast(paramClause2.values) && !defaultsLast(mergedParams)) {
+                      // e.g. an existing param got a default: keep the generated defaults-last order
+                      val (withDefault, withoutDefault) = mergedParams.partition(_.default.isDefined)
+                      val reordered = (withoutDefault ++ withDefault).map(_.syntax).mkString("(", ", ", ")")
+                      List(Patch.replaceTree(paramClause1, reordered))
+                    } else overwriteParamPatches ++ newParamPatches
                   case None =>
                     List.empty
                 }
@@ -424,7 +453,7 @@ class SourceMerger(
     // Terms that have meaningful merge semantics (vs. leaf expressions like Term.Apply)
     def isStructuralTerm(s: Stat): Boolean = s match {
       case _: Term.For | _: Term.ForYield | _: Term.PartialFunction | _: Term.Block => true
-      case _ => false
+      case _                                                                        => false
     }
     val (origTerms, origDefs) = originalBlock.stats.partition(isStructuralTerm)
     val (genTerms, genDefs) = generatedBlock.stats.partition(isStructuralTerm)
@@ -436,7 +465,12 @@ class SourceMerger(
       genTerms.find(gt => !matchedGenTerms.result().contains(gt)) match {
         case Some(genTerm) =>
           matchedGenTerms += genTerm
-          termPatches ++= patchTerms(origSourceLastToken, hasBody, origTerm.asInstanceOf[Term], genTerm.asInstanceOf[Term])
+          termPatches ++= patchTerms(
+            origSourceLastToken,
+            hasBody,
+            origTerm.asInstanceOf[Term],
+            genTerm.asInstanceOf[Term]
+          )
         case None =>
         // leave unchanged
       }
@@ -513,8 +547,8 @@ class SourceMerger(
   private def enumeratorBindingKey(qualifier: Enumerator): Option[(String, List[String])] = {
     val bindingPattern = qualifier match {
       case Enumerator.Generator(pat, _) => Some("gen" -> pat)
-      case Enumerator.Val(pat, _) => Some("val" -> pat)
-      case _ => None
+      case Enumerator.Val(pat, _)       => Some("val" -> pat)
+      case _                            => None
     }
     bindingPattern.flatMap { case (kind, pat) =>
       val names = pat.collect { case name: Pat.Var => name.name.value }
@@ -555,17 +589,38 @@ class SourceMerger(
       other.productPrefix
   }
 
-  /** Extracts method signature tokens (before body) to distinguish overloads by full signature. */
+  private def defParamClauses(d: Defn.Def): List[Term.ParamClause] =
+    d.paramClauseGroups.flatMap(_.paramClauses)
+
+  /** Source text without whitespace. Unlike `structure`, it is the same for a parsed tree and a quasiquoted one. */
+  private def normalizedSyntax(tree: Tree): String =
+    tree.syntax.replaceAll("\\s+", "")
+
+  /** Name and param types, to tell overloads apart. Built from the trees, not tokens: the token positions of a
+    * quasiquoted def and of its body are relative to each one, so they can't be compared.
+    */
   private def defSignatureKey(d: Defn.Def): String =
-    d.body.tokens.headOption match {
-      case Some(bodyFirstToken) =>
-        d.tokens
-          .takeWhile(_.pos.start < bodyFirstToken.pos.start)
-          .map(_.text)
-          .mkString("")
-      case None =>
-        d.name.value
+    d.name.value + defParamClauses(d)
+      .map(_.values.map(p => p.decltpe.map(normalizedSyntax).getOrElse("")).mkString("(", ",", ")"))
+      .mkString
+
+  /** Patches the param clauses and the return type of `d1` to those of `d2`, or None when the clauses differ in number.
+    */
+  private def signaturePatches(d1: Defn.Def, d2: Defn.Def): Option[List[Patch]] = {
+    val clauses1 = defParamClauses(d1)
+    val clauses2 = defParamClauses(d2)
+    Option.when(clauses1.size == clauses2.size) {
+      val clausePatches = clauses1.zip(clauses2).flatMap { case (clause1, clause2) =>
+        Option.when(normalizedSyntax(clause1) != normalizedSyntax(clause2))(Patch.replaceTree(clause1, clause2.syntax))
+      }
+      val returnTypePatches = (d1.decltpe, d2.decltpe) match {
+        case (Some(tpe1), Some(tpe2)) if normalizedSyntax(tpe1) != normalizedSyntax(tpe2) =>
+          List(Patch.replaceTree(tpe1, tpe2.syntax))
+        case _ => List.empty
+      }
+      clausePatches ++ returnTypePatches
     }
+  }
 
   private def toUniqueMap[T <: Tree](
       values: List[T],
