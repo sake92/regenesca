@@ -61,11 +61,10 @@ Merge rules:
 ## Release
 
 ```
-VERSION="x.y.z"
-git commit --allow-empty -am "Release $VERSION"
-git tag -a $VERSION -m "Release $VERSION"
-git push --atomic origin main $VERSION
+./scripts/release.sh <version>
 ```
+
+The script checks that the version is `X.Y.Z` and the tag doesn't exist yet, then makes an empty "Release X.Y.Z" commit, tags it, and pushes `main` and the tag together.
 
 Pushing a tag triggers `.github/workflows/release.yml` which runs CI tests then publishes to Sonatype (Maven Central).
 
