@@ -46,13 +46,17 @@ class SourceMerger(
     if (originalSource.stats.isEmpty) {
       ForComprehensionPrinter.syntax(overwriteSource)
     } else {
+      implicit val keepMarkers: KeepMarkers = KeepMarkers(originalSource)
       val origSourceLastToken = originalSource.tokens.last
       val patches =
         patchStats(origSourceLastToken, false, originalSource.stats, overwriteSource.stats)
       // println(s"GENERATED PATCHES: ${patches.mkString("\n")}")
       val ctx = scalafix.v0.RuleCtx(originalSource)
       val merged = PatchInternals.tokenPatchApply(ctx, None, patches)
-      ForComprehensionPrinter.syntax(merged.parse[Source].get)
+      val mergedSource = merged.parse[Source].get
+      val mergedKeepMarkers = KeepMarkers(mergedSource)
+      keepMarkers.checkPreservedIn(mergedKeepMarkers)
+      ForComprehensionPrinter.syntax(mergedSource, mergedKeepMarkers.containsRange _)
     }
 
   // TODO rename
@@ -62,7 +66,7 @@ class SourceMerger(
       originalStats: List[Stat],
       generatedStats: List[Stat],
       appendNewDefinitions: Boolean = true
-  ): List[Patch] = {
+  )(implicit keepMarkers: KeepMarkers): List[Patch] = {
     // dont consider new expressions at all!
     val overwritingStats = generatedStats.filterNot(_.isInstanceOf[Term])
     var usedOverwritingStats: Set[Stat] = Set.empty
@@ -124,7 +128,7 @@ class SourceMerger(
     }.toMap
 
     /* do the merging */
-    val patchesList: List[Patch] = originalStats.flatMap {
+    val patchExisting: Stat => List[Patch] = {
       case p1: Pkg =>
         overwritingPkgsMap.get(p1.name.value) match {
           case Some(p2) =>
@@ -370,7 +374,11 @@ class SourceMerger(
         List.empty
     }
 
-    val patches = patchesList.toBuffer
+    val patches = originalStats.flatMap { stat =>
+      val statPatches = patchExisting(stat)
+      // still marks the generated stat as used, so that it is not added
+      if (keepMarkers.isKept(stat)) List.empty else statPatches
+    }.toBuffer
 
     /* insert new stats at appropriate position */
     val newStats = overwritingStats.filterNot(usedOverwritingStats)
@@ -381,7 +389,8 @@ class SourceMerger(
     }
     locally {
       val newVals = newStats.collect { case v2: Defn.Val => v2 }
-      if (newVals.nonEmpty) {
+      // without existing stats they are added below, together with the other ones
+      if (newVals.nonEmpty && originalStats.nonEmpty) {
         usedOverwritingStats ++= newVals
         val lastValVar =
           originalStats
@@ -396,7 +405,7 @@ class SourceMerger(
     }
     locally {
       val newVars = newStats.collect { case v2: Defn.Var => v2 }
-      if (newVars.nonEmpty) {
+      if (newVars.nonEmpty && originalStats.nonEmpty) {
         usedOverwritingStats ++= newVars
         val lastValVar =
           originalStats
@@ -436,7 +445,9 @@ class SourceMerger(
           // println(s"INSERTING before $beforeStat OTHER STATS: ${otherStats}")
           otherStats.map { s =>
             val spaces = " " * beforeStat.pos.startColumn
-            Patch.addLeft(beforeStat, s"${s.syntax}\n" + spaces)
+            // must not come between the marker comment and the kept code
+            val position = keepMarkers.commentOf(beforeStat).getOrElse(beforeStat.tokens.head)
+            Patch.addLeft(position, s"${s.syntax}\n" + spaces)
           }
         }
         patches ++= newPatches
@@ -492,7 +503,7 @@ class SourceMerger(
       original: Defn.ExtensionGroup,
       generated: Defn.ExtensionGroup,
       generatedStats: List[Stat]
-  ): List[Patch] = {
+  )(implicit keepMarkers: KeepMarkers): List[Patch] = {
     val groups1 = original.paramClauseGroup.toList
     val groups2 = generated.paramClauseGroup.toList
     val stats = extensionStats(original)
@@ -907,7 +918,7 @@ class SourceMerger(
       hasBody: Boolean,
       originalTerm: Term,
       overwriteTerm: Term
-  ): List[Patch] =
+  )(implicit keepMarkers: KeepMarkers): List[Patch] =
     (originalTerm, overwriteTerm) match {
       case (t1: Term.Block, t2: Term.Block) =>
         mergeBlockTerms(origSourceLastToken, hasBody, t1, t2)
@@ -954,7 +965,7 @@ class SourceMerger(
       hasBody: Boolean,
       originalBlock: Term.Block,
       generatedBlock: Term.Block
-  ): List[Patch] = {
+  )(implicit keepMarkers: KeepMarkers): List[Patch] = {
     // Terms that have meaningful merge semantics (vs. leaf expressions like Term.Apply)
     def isStructuralTerm(s: Stat): Boolean = s match {
       case _: Term.For | _: Term.ForYield | _: Term.PartialFunction | _: Term.Block => true
@@ -970,12 +981,13 @@ class SourceMerger(
       genTerms.find(gt => !matchedGenTerms.result().contains(gt)) match {
         case Some(genTerm) =>
           matchedGenTerms += genTerm
-          termPatches ++= patchTerms(
-            origSourceLastToken,
-            hasBody,
-            origTerm.asInstanceOf[Term],
-            genTerm.asInstanceOf[Term]
-          )
+          if (!keepMarkers.isKept(origTerm))
+            termPatches ++= patchTerms(
+              origSourceLastToken,
+              hasBody,
+              origTerm.asInstanceOf[Term],
+              genTerm.asInstanceOf[Term]
+            )
         case None =>
         // leave unchanged
       }
@@ -1173,7 +1185,7 @@ class SourceMerger(
       hasBody: Boolean,
       originalCases: List[Case],
       overwritingCases: List[Case]
-  ): List[Patch] = {
+  )(implicit keepMarkers: KeepMarkers): List[Patch] = {
     var usedOverwritingCases: Set[Case] = Set.empty
     val overwritingCasesMap = overwritingCases.map { c2 =>
       c2.pat.structure -> c2
@@ -1182,7 +1194,8 @@ class SourceMerger(
       overwritingCasesMap.get(c1.pat.structure) match {
         case Some(c2) =>
           usedOverwritingCases += c2
-          patchTerms(origSourceLastToken, hasBody, c1.body, c2.body)
+          if (keepMarkers.isKept(c1)) List.empty
+          else patchTerms(origSourceLastToken, hasBody, c1.body, c2.body)
         case None =>
           List.empty
       }

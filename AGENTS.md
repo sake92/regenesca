@@ -27,6 +27,7 @@
 
 - `RegenescaGenerator` — top-level orchestrator. Takes `SourceMerger`, calls `generate(Seq[GeneratedFileSource])`
 - `SourceMerger` — the merge engine. Accepts `mergeDefBodies: Boolean` (default `true`), `ForComprehensionMergeStrategy` (default `PreserveUserExpressions`) and `DefMatchStrategy` (default `BySignatureOrName`)
+- `KeepMarkers` — finds `// regenesca: keep` comments; marked stats/cases are matched but not patched, and a lost or invalid marker is an error
 - `GeneratedFileSource(path: Path, source: Source)` — pairs a file path with a Scalameta `Source` AST
 
 ### How merging works

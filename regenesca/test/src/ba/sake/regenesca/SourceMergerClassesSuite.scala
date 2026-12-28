@@ -203,4 +203,16 @@ class VetController() extends SharafController {
     assertEqStructure(merged, generated)
   }
 
+  test("should add vals and vars to an empty body") {
+    checkMerge(
+      "object O",
+      "object O { val a = 1; var b = 1; def c = 1 }",
+      "object O { val a = 1; var b = 1; def c = 1 }"
+    )
+    checkMerge(
+      "class P(x: Int) {}",
+      "class P(x: Int) { val a = 1; var b = 1; def c = 1 }",
+      "class P(x: Int) { val a = 1; var b = 1; def c = 1 }"
+    )
+  }
 }

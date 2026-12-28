@@ -43,6 +43,20 @@ The merge looks roughly as follows:
 - comments are not preserved
 - it ignores expressions when merging
 
+### Keeping your code
+
+Put a `// regenesca: keep` comment above a definition (or a statement, or a `case`) to leave all of it as it is:
+```scala
+// regenesca: keep
+def findAll(): List[User] = myCustomQuery()
+```
+The generator will not change it, and will not add its own version next to it.
+On a `class` it means that no members or params are added either.  
+Above the `package` clause, at the top of a file, it keeps the whole file.
+
+Single params can't be marked, mark the whole `class` or `def`. Same for the `case`s of an `enum` that is changed.
+You get an error if a comment can't be respected.
+
 ### Changed `def` signatures
 
 By default a `def` is matched by its name and param types, and then by its name only (if it is not overloaded).

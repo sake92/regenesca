@@ -6,7 +6,13 @@ import scala.meta._
 object ForComprehensionPrinter {
   private case class Edit(start: Int, end: Int, replacement: String)
 
-  def syntax(tree: Tree)(implicit dialect: Dialect): String = {
+  def syntax(tree: Tree)(implicit dialect: Dialect): String =
+    syntax(tree, (_, _) => false)
+
+  /** @param isKept
+    *   tells if the code in a range (start, end) must stay as it is
+    */
+  private[regenesca] def syntax(tree: Tree, isKept: (Int, Int) => Boolean)(implicit dialect: Dialect): String = {
     val printed = tree.syntax
     val parsed = tree match {
       case _: Source => printed.parse[Source].get
@@ -16,8 +22,8 @@ object ForComprehensionPrinter {
     }
 
     val edits = parsed.collect {
-      case term: Term.For      => qualifierEdits(term)
-      case term: Term.ForYield => qualifierEdits(term)
+      case term: Term.For if !isKept(term.pos.start, term.pos.end)      => qualifierEdits(term)
+      case term: Term.ForYield if !isKept(term.pos.start, term.pos.end) => qualifierEdits(term)
     }.flatten
 
     edits.sortBy(_.start).reverse.foldLeft(printed) { (result, edit) =>
