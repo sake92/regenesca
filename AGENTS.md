@@ -41,10 +41,12 @@ Merge rules:
 - abstract `def`/`val`/`var`/`type`/`given` — match like the concrete ones; overwrite
 - secondary constructor — match by param types; keep (or overwrite if `mergeDefBodies=false`)
 - `def` — match by full signature, then by unique name (`DefMatchStrategy.BySignature` turns the latter off, so a changed signature is added as an overload); merge bodies (or overwrite if `mergeDefBodies=false`)
-- `val`/`var` — match by name (patterns by all bound names); overwrite
+- `val`/`var` — match by name (patterns by all bound names); overwrite; a new one goes before the vals that follow it in the generated code
+- class params — match by name; overwrite; a new one goes in its generated position
+- code that is not patched keeps its formatting; only new or changed for-comprehensions are laid out
 - `enum`/`type` — overwrite entirely
 - `given` — match by composite key; overwrite
-- `import`/`export` — add if not already present
+- `import`/`export` — add if not already present (imports: only the missing names, after the last import in the same scope)
 - `case` branches — merge by pattern
 - Expressions inside method bodies are preserved (not managed)
 - User-added members not in generated source are left untouched

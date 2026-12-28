@@ -56,7 +56,13 @@ class SourceMerger(
       val mergedSource = merged.parse[Source].get
       val mergedKeepMarkers = KeepMarkers(mergedSource)
       keepMarkers.checkPreservedIn(mergedKeepMarkers)
-      ForComprehensionPrinter.syntax(mergedSource, mergedKeepMarkers.containsRange _)
+      // the ones that were not changed stay as the user wrote them
+      val originalFors = originalSource.collect { case t @ (_: Term.For | _: Term.ForYield) => t.pos.text }.toSet
+      ForComprehensionPrinter.syntax(
+        mergedSource,
+        (start, end) =>
+          originalFors.contains(merged.substring(start, end)) || mergedKeepMarkers.containsRange(start, end)
+      )
     }
 
   // TODO rename
@@ -133,7 +139,8 @@ class SourceMerger(
         overwritingPkgsMap.get(p1.name.value) match {
           case Some(p2) =>
             usedOverwritingStats += p2
-            patchStats(origSourceLastToken, hasBody, p1.stats, p2.stats)
+            if (p1.stats.isEmpty) fillEmptyPkg(p1, p2.stats)
+            else patchStats(origSourceLastToken, hasBody, p1.stats, p2.stats)
           case None =>
             List.empty
         }
@@ -237,28 +244,33 @@ class SourceMerger(
                       }
                     }
                     val newParams = paramClause2.values.filterNot(usedOverwritingParams)
-                    val newParamPatches = if (paramClause1.values.isEmpty) newParams.zipWithIndex.map { case (p2, i) =>
-                      val prefix = if (i == 0) "" else ", "
-                      Patch.addLeft(paramClause1.tokens.last, s"${prefix}${p2.syntax}")
+                    // params with defaults are usually last, so put a new non-default param
+                    // just before the first param that (after merging) has a default
+                    val firstDefaultParam = paramClause1.values.find { param1 =>
+                      overwritingParamsMap.getOrElse(param1.name.value, param1).default.isDefined
                     }
-                    else {
-                      // params with defaults are usually last, so put a new non-default param
-                      // just before the first param that (after merging) has a default
-                      val firstDefaultParam = paramClause1.values.find { param1 =>
-                        overwritingParamsMap.getOrElse(param1.name.value, param1).default.isDefined
+                    // the original param that a new one goes before, or None if it goes last
+                    val newParamTargets = newParams.map { p2 =>
+                      val sameOrder = nextInOrder(paramClause2.values, p2)(g =>
+                        paramClause1.values.find(_.name.value == g.name.value)
+                      )
+                      p2 -> sameOrder.orElse(firstDefaultParam.filter(_ => p2.default.isEmpty))
+                    }
+                    val newParamPatches =
+                      if (paramClause1.values.isEmpty) newParams.zipWithIndex.map { case (p2, i) =>
+                        val prefix = if (i == 0) "" else ", "
+                        Patch.addLeft(paramClause1.tokens.last, s"${prefix}${p2.syntax}")
                       }
-                      newParams.map { p2 =>
-                        firstDefaultParam match {
-                          case Some(defaultParam) if p2.default.isEmpty =>
-                            Patch.addLeft(defaultParam, s"${p2.syntax}, ")
-                          case _ =>
-                            Patch.addRight(paramClause1.values.last, s", ${p2.syntax}")
+                      else
+                        newParamTargets.map {
+                          case (p2, Some(target)) => Patch.addLeft(target, s"${p2.syntax}, ")
+                          case (p2, None)         => Patch.addRight(paramClause1.values.last, s", ${p2.syntax}")
                         }
-                      }
-                    }
                     // the merged params, in the order the patches above leave them
-                    val mergedParams =
-                      paramClause1.values.map(p1 => overwritingParamsMap.getOrElse(p1.name.value, p1)) ++ newParams
+                    val mergedParams = paramClause1.values.flatMap { p1 =>
+                      newParamTargets.collect { case (p2, Some(target)) if target eq p1 => p2 } :+
+                        overwritingParamsMap.getOrElse(p1.name.value, p1)
+                    } ++ newParamTargets.collect { case (p2, None) => p2 }
                     def defaultsLast(params: List[Term.Param]): Boolean =
                       params.dropWhile(_.default.isEmpty).forall(_.default.isDefined)
                     if (paramClause1.mod.isEmpty && defaultsLast(paramClause2.values) && !defaultsLast(mergedParams)) {
@@ -377,8 +389,12 @@ class SourceMerger(
     // in a block without vals the new ones go before its first statement, together with the other definitions
     val addValsAfterExisting = originalStats.nonEmpty &&
       (insertNewDefinitionsBefore.isEmpty || originalStats.exists(s => s.is[Defn.Val] || s.is[Defn.Var]))
+    var originalsByGenerated: Map[Stat, Stat] = Map.empty
     val patches = originalStats.flatMap { stat =>
+      val usedBefore = usedOverwritingStats
       val statPatches = patchExisting(stat)
+      if (usedOverwritingStats.size > usedBefore.size)
+        originalsByGenerated ++= usedOverwritingStats.diff(usedBefore).map(_ -> stat)
       // still marks the generated stat as used, so that it is not added
       if (keepMarkers.isKept(stat)) List.empty else statPatches
     }.toBuffer
@@ -387,11 +403,25 @@ class SourceMerger(
     val newStats = overwritingStats.filterNot(usedOverwritingStats)
     locally {
       val newImports = newStats.collect { case i2: Import => i2 }
-      usedOverwritingStats ++= newImports
-      patches ++= newImports.flatMap(_.importers.map(i => Patch.addGlobalImport(i)))
+      // otherwise they are added with the other new stats
+      if (originalStats.nonEmpty) {
+        usedOverwritingStats ++= newImports
+        patches ++= addImports(originalStats, newImports.flatMap(_.importers))
+      }
+    }
+    // a new val goes before the vals that are after it in the generated code, because they can use it
+    locally {
+      def isValOrVar(stat: Stat): Boolean = stat.is[Defn.Val] || stat.is[Defn.Var]
+      val generatedVals = overwritingStats.filter(isValOrVar)
+      generatedVals.filterNot(usedOverwritingStats).foreach { v =>
+        nextInOrder(generatedVals, v)(originalsByGenerated.get).foreach { next =>
+          usedOverwritingStats += v
+          patches += addBefore(next, v)
+        }
+      }
     }
     locally {
-      val newVals = newStats.collect { case v2: Defn.Val => v2 }
+      val newVals = newStats.collect { case v2: Defn.Val if !usedOverwritingStats(v2) => v2 }
       if (newVals.nonEmpty && addValsAfterExisting) {
         usedOverwritingStats ++= newVals
         val lastValVar =
@@ -400,13 +430,13 @@ class SourceMerger(
             .getOrElse(originalStats.last)
         // try to keep existing indentation...
         patches ++= newVals.map { v =>
-          val indentedVal = StringUtils.indent(v.syntax, lastValVar.pos.startColumn)
-          Patch.addRight(lastValVar, "\n" + indentedVal)
+          val indentedVal = indent(v, lastValVar.pos.startColumn)
+          Patch.addRight(endOfLine(lastValVar), "\n" + indentedVal)
         }
       }
     }
     locally {
-      val newVars = newStats.collect { case v2: Defn.Var => v2 }
+      val newVars = newStats.collect { case v2: Defn.Var if !usedOverwritingStats(v2) => v2 }
       if (newVars.nonEmpty && addValsAfterExisting) {
         usedOverwritingStats ++= newVars
         val lastValVar =
@@ -414,8 +444,8 @@ class SourceMerger(
             .findLast(s => s.isInstanceOf[Defn.Val] || s.isInstanceOf[Defn.Var])
             .getOrElse(originalStats.last)
         patches ++= newVars.map { v =>
-          val indentedVar = StringUtils.indent(v.syntax, lastValVar.pos.startColumn)
-          Patch.addRight(lastValVar, "\n" + indentedVar)
+          val indentedVar = indent(v, lastValVar.pos.startColumn)
+          Patch.addRight(endOfLine(lastValVar), "\n" + indentedVar)
         }
       }
     }
@@ -428,8 +458,8 @@ class SourceMerger(
             case Some(after) =>
               // println(s"INSERTING after $afterStat OTHER STATS: ${otherStats}")
               otherStats.map { s =>
-                val indentedStat = StringUtils.indent(s.syntax, after.pos.startColumn)
-                Patch.addRight(after, "\n" + indentedStat)
+                val indentedStat = indent(s, after.pos.startColumn)
+                Patch.addRight(endOfLine(after), "\n" + indentedStat)
               }
             case None =>
               if (hasBody) {
@@ -445,7 +475,7 @@ class SourceMerger(
           // in a block
           insertNewDefinitionsBefore.toList.flatMap { before =>
             val spaces = " " * before.pos.startColumn
-            otherStats.map(s => Patch.addLeft(before, s"${s.syntax}\n" + spaces))
+            otherStats.map(s => Patch.addLeft(before, s"${indent(s, spaces.length).drop(spaces.length)}\n" + spaces))
           }
         }
         patches ++= newPatches
@@ -997,7 +1027,7 @@ class SourceMerger(
       val insertionPoint = origTerms.lastOption.orElse(originalBlock.stats.lastOption)
       insertionPoint.foreach { ref =>
         unmatchedGenTerms.foreach { term =>
-          val indented = StringUtils.indent(term.syntax, ref.pos.startColumn)
+          val indented = indent(term, ref.pos.startColumn)
           termPatches += Patch.addRight(ref, "\n" + indented)
         }
       }
@@ -1031,13 +1061,124 @@ class SourceMerger(
       val first = expression.tokens.head
       val indentation = lineBefore(first).takeWhile(_ == ' ').length
       def indented(stats: List[Stat]): String =
-        stats.map(s => "\n" + StringUtils.indent(s.syntax, indentation + 2)).mkString
+        stats.map(s => "\n" + indent(s, indentation + 2)).mkString
       // same as when merging blocks, new structural terms go last
       val (newTerms, newDefs) = newStats.partition(isStructuralTerm)
       List(
         Patch.addLeft(first, "{" + indented(newDefs) + "\n" + " " * (indentation + 2)),
         Patch.addRight(expression.tokens.last, indented(newTerms) + "\n" + " " * indentation + "}")
       )
+    }
+
+  /** The original of the first generated element after `element` that has one. None if there isn't any, or if the
+    * originals are in a different order, so that `element` would end up before something that it follows.
+    */
+  private def nextInOrder[T <: Tree](generated: List[T], element: T)(originalOf: T => Option[T]): Option[T] = {
+    val (before, after) = generated.span(_ ne element)
+    after.drop(1).flatMap(originalOf(_)).headOption.filter { next =>
+      before.flatMap(originalOf(_)).forall(_.pos.start < next.pos.start)
+    }
+  }
+
+  /** Adds a new stat on its own line before an original one and the comments directly above it. */
+  private def addBefore(original: Stat, stat: Stat): Patch = {
+    val anchor = startWithComments(original)
+    val column = anchor.pos.startColumn
+    Patch.addLeft(anchor, indent(stat, column).drop(column) + "\n" + " " * column)
+  }
+
+  /** First token of the comments directly above the stat (without empty lines), or of the stat itself. */
+  private def startWithComments(stat: Stat): Token = {
+    val before = sourceTokens(stat).takeWhile(_.start < stat.pos.start).filterNot(_.text.trim.isEmpty).reverse.toList
+    before
+      .zip(before.drop(1).map(_.pos.endLine) :+ -1)
+      .foldLeft((stat.tokens.head, true)) { case ((start, isAdjacent), (token, previousEndLine)) =>
+        val isAbove = isAdjacent && token.is[Token.Comment] && !token.text.startsWith("//>") &&
+          token.pos.endLine == start.pos.startLine - 1 && token.pos.startLine != previousEndLine
+        if (isAbove) (token, true) else (start, false)
+      }
+      ._1
+  }
+
+  /** Last token of the stat, or of the comment after it in the same line. */
+  private def endOfLine(stat: Stat): Token = {
+    val last = stat.tokens.last
+    sourceTokens(stat)
+      .dropWhile(_.start < stat.pos.end)
+      .takeWhile(t => t.is[Token.Comment] || t.text.nonEmpty && t.text.forall(c => c == ' ' || c == '\t'))
+      .findLast(t => t.is[Token.Comment] && t.pos.startLine == last.pos.endLine)
+      .getOrElse(last)
+  }
+
+  @tailrec
+  private def sourceTokens(tree: Tree): Tokens = tree.parent match {
+    case Some(parent) => sourceTokens(parent)
+    case None         => tree.tokens
+  }
+
+  /** Like `tree.syntax` with indented lines, but without changing multi-line string literals. */
+  private def indent(tree: Tree, spaces: Int): String = {
+    val text = tree.syntax
+    val literals = text.tokenize.get.collect {
+      case t @ (_: Token.Constant.String | _: Token.Interpolation.Part) if t.text.contains('\n') => (t.start, t.end)
+    }.toList
+    val indentation = " " * spaces
+    // the syntax of a parsed tree is its original text: only the first line comes without its old indentation
+    val oldIndentation =
+      if (tree.pos.text == text) tree.tokens.headOption.fold(0)(lineBefore(_).takeWhile(_ == ' ').length) else 0
+    def withoutOldIndentation(line: String): String =
+      line.drop(line.takeWhile(_ == ' ').length.min(oldIndentation))
+    text
+      .split("\n", -1)
+      .foldLeft((new StringBuilder, 0)) { case ((sb, lineStart), line) =>
+        if (lineStart > 0) sb.append('\n')
+        val isInLiteral = literals.exists { case (start, end) => start < lineStart && lineStart <= end }
+        val newLine =
+          if (isInLiteral) line
+          else indentation + (if (lineStart > 0) withoutOldIndentation(line) else line)
+        (sb.append(newLine), lineStart + line.length + 1)
+      }
+      ._1
+      .toString
+  }
+
+  /** Adds the missing imports after the last original one, or before the first stat. Not with scalafix's
+    * `addGlobalImport`: it can't handle `given` imports.
+    */
+  @tailrec
+  private def addImports(originalStats: List[Stat], importers: List[Importer]): List[Patch] = originalStats match {
+    case List(pkg: Pkg) if pkg.stats.nonEmpty => addImports(pkg.stats, importers)
+    case _ =>
+      val existing = originalStats.collect { case i: Import => i.importers }.flatten
+      def keys(importer: Importer) = importer.importees.map(i => (importer.ref.structure, i.structure))
+      val (_, missing) = importers.foldLeft((existing.flatMap(keys).toSet, List.empty[Importer])) {
+        case ((seen, acc), importer) =>
+          val importees = importer.importees.zip(keys(importer)).filterNot(i => seen(i._2)).map(_._1)
+          val added = Option.when(importees.nonEmpty)(importer.copy(importees = importees))
+          (seen ++ keys(importer), acc ++ added)
+      }
+      val imports = missing.map(i => Import(List(i)))
+      originalStats.findLast(_.is[Import]) match {
+        case Some(last) =>
+          imports.map(i => Patch.addRight(endOfLine(last), "\n" + indent(i, last.pos.startColumn)))
+        case None =>
+          imports.map(i => addBefore(originalStats.head, i))
+      }
+  }
+
+  private def fillEmptyPkg(pkg: Pkg, stats: List[Stat]): List[Patch] =
+    if (stats.isEmpty) List.empty
+    else if (pkg.tokens.last.is[Token.RightBrace]) {
+      val brace = pkg.tokens.last
+      val indentation = lineBefore(brace).takeWhile(_ == ' ').length
+      val newStats = stats.map(indent(_, indentation + 2)).mkString("\n", "\n", "\n" + " " * indentation)
+      List(Patch.addLeft(brace, newStats))
+    } else {
+      // after the comments, if there is nothing else in the file
+      val after = sourceTokens(pkg).dropWhile(_.start < pkg.ref.pos.end).filterNot(_.text.trim.isEmpty).toList
+      val last = if (after.forall(_.is[Token.Comment])) after.lastOption else None
+      val newStats = stats.map(_.syntax).mkString("\n\n", "\n", "")
+      List(Patch.addRight(last.getOrElse(pkg.ref.tokens.last), newStats))
     }
 
   /** Text between the start of the line and the token */
@@ -1049,7 +1190,7 @@ class SourceMerger(
     block.tokens.lastOption.filter(t => stats.nonEmpty && t.is[Token.RightBrace]).toList.map { brace =>
       val beforeBrace = lineBefore(brace)
       val indentation = beforeBrace.takeWhile(_ == ' ').length
-      val newStats = stats.map(s => StringUtils.indent(s.syntax, indentation + 2)).mkString("\n")
+      val newStats = stats.map(s => indent(s, indentation + 2)).mkString("\n")
       // the brace can already be on its own line
       val newText = if (beforeBrace.length == indentation) newStats.drop(indentation) else "\n" + newStats
       Patch.addLeft(brace, newText + "\n" + " " * indentation)
@@ -1089,19 +1230,22 @@ class SourceMerger(
     }
 
   private def mergeEnumerators(originalEnums: List[Enumerator], generatedEnums: List[Enumerator]): List[Enumerator] = {
-    val generatedByKey = toUniqueMap(generatedEnums, enumeratorMergeKey, "for-comprehension qualifiers")
-    val mergedExisting = originalEnums.map { qualifier =>
-      val key = enumeratorMergeKey(qualifier)
-      generatedByKey.getOrElse(key, qualifier)
+    // the same qualifier can be there more than once, e.g. `_ <- step(1); _ <- step(2)`, so they are paired in order
+    def withKeys(enums: List[Enumerator]): List[((String, Int), Enumerator)] = {
+      val keys = enums.map(enumeratorMergeKey)
+      keys.zipWithIndex.map { case (key, i) => key -> keys.take(i).count(_ == key) }.zip(enums)
     }
-    val replacedKeys = originalEnums.map(enumeratorMergeKey).toSet.intersect(generatedByKey.keySet)
+    val originalWithKeys = withKeys(originalEnums)
+    val generatedWithKeys = withKeys(generatedEnums)
+    val generatedByKey = generatedWithKeys.toMap
+    val mergedExisting = originalWithKeys.map { case (key, qualifier) => generatedByKey.getOrElse(key, qualifier) }
+    val replacedKeys = originalWithKeys.map(_._1).toSet.intersect(generatedByKey.keySet)
     val existingBindings = originalEnums.flatMap(enumeratorBindingKey).toSet
-    val newGenerated = generatedEnums.filter { qualifier =>
-      val key = enumeratorMergeKey(qualifier)
+    val newGenerated = generatedWithKeys.filterNot { case (key, qualifier) =>
       // A changed callee can be the user's implementation of a scaffold qualifier.
       // Keep it rather than appending a second qualifier for the same binding.
-      !replacedKeys.contains(key) && !enumeratorBindingKey(qualifier).exists(existingBindings)
-    }
+      replacedKeys.contains(key) || enumeratorBindingKey(qualifier).exists(existingBindings)
+    }.map(_._2)
     mergedExisting ++ newGenerated
   }
 
@@ -1229,7 +1373,7 @@ class SourceMerger(
       case block: Term.Block => block.stats
       case term              => List(term)
     }
-    val newStats = stats.map(s => "\n" + StringUtils.indent(s.syntax, original.pos.startColumn + 2)).mkString
+    val newStats = stats.map(s => "\n" + indent(s, original.pos.startColumn + 2)).mkString
     original.tokens.findLast(_.is[Token.RightArrow]).filter(_ => stats.nonEmpty).map(Patch.addRight(_, newStats)).toList
   }
 
@@ -1263,7 +1407,7 @@ class SourceMerger(
     }
     val newCases = overwritingCases.filterNot(usedOverwritingCases)
     overwritePatches ++ newCases.map { c =>
-      val indentedCase = StringUtils.indent(c.syntax, originalCases.last.pos.startColumn)
+      val indentedCase = indent(c, originalCases.last.pos.startColumn)
       Patch.addRight(originalCases.last, "\n" + indentedCase)
     }
   }
