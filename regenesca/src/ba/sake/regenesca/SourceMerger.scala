@@ -65,7 +65,7 @@ class SourceMerger(
       hasBody: Boolean,
       originalStats: List[Stat],
       generatedStats: List[Stat],
-      appendNewDefinitions: Boolean = true
+      insertNewDefinitionsBefore: Option[Token] = None
   )(implicit keepMarkers: KeepMarkers): List[Patch] = {
     // dont consider new expressions at all!
     val overwritingStats = generatedStats.filterNot(_.isInstanceOf[Term])
@@ -420,7 +420,7 @@ class SourceMerger(
     locally {
       val otherStats = overwritingStats.filterNot(usedOverwritingStats)
       if (otherStats.nonEmpty) {
-        val newPatches = if (appendNewDefinitions) {
+        val newPatches = if (insertNewDefinitionsBefore.isEmpty) {
           val afterStat = originalStats.lastOption
           afterStat match {
             case Some(after) =>
@@ -441,13 +441,9 @@ class SourceMerger(
           }
         } else {
           // in a block
-          val beforeStat = originalStats.head
-          // println(s"INSERTING before $beforeStat OTHER STATS: ${otherStats}")
-          otherStats.map { s =>
-            val spaces = " " * beforeStat.pos.startColumn
-            // must not come between the marker comment and the kept code
-            val position = keepMarkers.commentOf(beforeStat).getOrElse(beforeStat.tokens.head)
-            Patch.addLeft(position, s"${s.syntax}\n" + spaces)
+          insertNewDefinitionsBefore.toList.flatMap { before =>
+            val spaces = " " * before.pos.startColumn
+            otherStats.map(s => Patch.addLeft(before, s"${s.syntax}\n" + spaces))
           }
         }
         patches ++= newPatches
@@ -1006,10 +1002,29 @@ class SourceMerger(
     }
 
     // Def-level stats (Val, Def, Import, Class, etc.) handled via patchStats
-    val defPatches = patchStats(origSourceLastToken, hasBody, origDefs, genDefs, appendNewDefinitions = false)
-
-    termPatches.result() ++ defPatches
+    // new ones go before the first stat, but not between it and its marker comment
+    val insertBefore = origDefs.headOption
+      .orElse(originalBlock.stats.headOption)
+      .map(stat => keepMarkers.commentOf(stat).getOrElse(stat.tokens.head))
+    insertBefore match {
+      case Some(_) =>
+        termPatches.result() ++
+          patchStats(origSourceLastToken, hasBody, origDefs, genDefs, insertNewDefinitionsBefore = insertBefore)
+      case None =>
+        fillEmptyBlock(originalBlock, generatedBlock.stats.filter(s => isStructuralTerm(s) || !s.is[Term]))
+    }
   }
+
+  /** Adds the stats before the closing brace. A block without braces is an empty `case` body, see [[patchCases]]. */
+  private def fillEmptyBlock(block: Term.Block, stats: List[Stat]): List[Patch] =
+    block.tokens.lastOption.filter(t => stats.nonEmpty && t.is[Token.RightBrace]).toList.map { brace =>
+      val beforeBrace = brace.input.text.take(brace.start).reverse.takeWhile(_ != '\n').reverse
+      val indentation = beforeBrace.takeWhile(_ == ' ').length
+      val newStats = stats.map(s => StringUtils.indent(s.syntax, indentation + 2)).mkString("\n")
+      // the brace can already be on its own line
+      val newText = if (beforeBrace.length == indentation) newStats.drop(indentation) else "\n" + newStats
+      Patch.addLeft(brace, newText + "\n" + " " * indentation)
+    }
 
   private def mergeForTerm(original: Term.For, generated: Term.For): Term.For = {
     val mergedEnums = mergeEnumerators(original.enums, generated.enums)
@@ -1180,6 +1195,15 @@ class SourceMerger(
     grouped.collect { case (k, v) if v.size == 1 => k -> v.head }.toMap
   }
 
+  private def fillEmptyCase(original: Case, generated: Case): List[Patch] = {
+    val stats = generated.body match {
+      case block: Term.Block => block.stats
+      case term              => List(term)
+    }
+    val newStats = stats.map(s => "\n" + StringUtils.indent(s.syntax, original.pos.startColumn + 2)).mkString
+    original.tokens.findLast(_.is[Token.RightArrow]).filter(_ => stats.nonEmpty).map(Patch.addRight(_, newStats)).toList
+  }
+
   private def patchCases(
       origSourceLastToken: Token,
       hasBody: Boolean,
@@ -1195,6 +1219,7 @@ class SourceMerger(
         case Some(c2) =>
           usedOverwritingCases += c2
           if (keepMarkers.isKept(c1)) List.empty
+          else if (c1.body.tokens.isEmpty) fillEmptyCase(c1, c2)
           else patchTerms(origSourceLastToken, hasBody, c1.body, c2.body)
         case None =>
           List.empty

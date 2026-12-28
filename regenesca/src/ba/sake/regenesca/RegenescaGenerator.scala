@@ -11,7 +11,13 @@ class RegenescaGenerator(merger: SourceMerger)(implicit dialect: Dialect) {
       Files.createDirectories(filePath.getParent)
       if (Files.exists(filePath)) {
         val fileSource = readFileSource(filePath)
-        val regeneratedFileSource = merger.merge(fileSource, generatedFileSource.source)
+        val regeneratedFileSource =
+          try merger.merge(fileSource, generatedFileSource.source)
+          catch {
+            case e: IllegalArgumentException =>
+              val reason = e.getMessage.stripPrefix("[regenesca] ")
+              throw new IllegalArgumentException(s"[regenesca] Can't merge $filePath: $reason", e)
+          }
         Files.writeString(filePath, withTrailingNewline(regeneratedFileSource))
       } else {
         Files.writeString(filePath, withTrailingNewline(ForComprehensionPrinter.syntax(generatedFileSource.source)))
