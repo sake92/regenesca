@@ -95,4 +95,34 @@ class SourceMergerProps extends munit.ScalaCheckSuite {
       assertEquals(merge(merged, example.all), merged, "second run")
     }
   }
+
+  /** Renders enum cases, with some of the plain ones in the same `case` */
+  private def genEnum(cases: List[String]): Gen[String] =
+    Gen.listOfN(cases.size, Gen.oneOf(true, false)).map { joins =>
+      val lines = cases.zip(joins).foldLeft(List.empty[String]) {
+        case (last :: rest, (name, true)) if !last.contains("(") && !name.contains("(") => s"$last, $name" :: rest
+        case (lines, (name, _))                                                           => s"case $name" :: lines
+      }
+      lines.reverse.mkString("enum E {\n  ", "\n  ", "\n  def mine = 1\n}")
+    }
+
+  property("enum cases end up in the generated order, and a second run changes nothing") {
+    val names = List("A", "B", "C", "D", "F", "G")
+    def withParams(all: List[String]): Gen[List[String]] =
+      Gen.listOfN(all.size, Gen.oneOf(true, false, false)).map(all.zip(_).map { case (n, p) => if (p) s"$n(x: Int)" else n })
+    val genEnums = for {
+      generated <- withParams(names).flatMap(genEnum)
+      some <- Gen.atLeastOne(names).map(some => names.filter(some.contains))
+      original <- withParams(some).flatMap(genEnum)
+    } yield (original, generated)
+    def cases(text: String): List[(String, Boolean)] = text.parse[Source].get.collect {
+      case c: Defn.EnumCase         => List(c.name.value -> c.ctor.paramClauses.nonEmpty)
+      case c: Defn.RepeatedEnumCase => c.cases.map(_.value -> false)
+    }.flatten
+    Prop.forAllNoShrink(genEnums) { case (original, generated) =>
+      val merged = merge(original, generated)
+      assertEquals(cases(merged), cases(generated), s"$original\n$generated\n$merged")
+      assertEquals(merge(merged, generated), merged, "second run")
+    }
+  }
 }

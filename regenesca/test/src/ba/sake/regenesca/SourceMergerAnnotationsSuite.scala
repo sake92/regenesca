@@ -92,7 +92,7 @@ class SourceMergerAnnotationsSuite extends BaseSuite {
     checkMerge(
       "@mine enum E(@mine x: Int) { @c(n = 1, d = 2) case A(@mine y: Int) extends E(1); @mine case B, C; @mine def f = 1 }",
       "enum E(x: Int) { @c(n = 3) case A(y: Int) extends E(2); case B, C; def f = 2 }",
-      "@mine enum E(@mine x: Int) { @c(n = 3, d = 2) case A(@mine y: Int) extends E(2); @mine case B, C; @mine def f = 2 }"
+      "@mine enum E(@mine x: Int) { @c(n = 3, d = 2) case A(@mine y: Int) extends E(2); @mine case B, C; @mine def f = 1 }"
     )
   }
 
@@ -139,9 +139,9 @@ class SourceMergerAnnotationsSuite extends BaseSuite {
       "object O { given a: A with { extension (@mine s: String) { @c(n = 3, d = 2) def b = 2; def d = 2 } } }"
     )
     checkMerge(
-      "enum E { case A; extension (s: String) @mine def b = 1 }",
-      "enum E { case A; extension (s: String) def b = 2 }",
-      "enum E { case A; extension (s: String) @mine def b = 2 }"
+      "object O { given a: A = new A { val x = 1 }; given b: B with { extension (s: String) @mine def b = 1 } }",
+      "object O { given b: B with { extension (s: String) def b = 2 } }",
+      "object O { given a: A = new A { val x = 1 }; given b: B with { extension (s: String) @mine def b = 2 } }"
     )
   }
 

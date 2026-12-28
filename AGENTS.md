@@ -44,7 +44,8 @@ Merge rules:
 - `val`/`var` — match by name (patterns by all bound names); overwrite; a new one goes before the vals that follow it in the generated code
 - class params — match by name; overwrite; a new one goes in its generated position
 - code that is not patched keeps its formatting; only new or changed for-comprehensions are laid out
-- `enum`/`type` — overwrite entirely
+- `enum` — merge header (also missing `derives`) and members like a class; match cases by name (also inside `case A, B`), overwrite them, add new ones in their generated position; cases that are no longer generated stay
+- `type` — overwrite entirely
 - `given` — match by name, or by type if anonymous; one without params also by type when it was renamed; overwrite
 - `import`/`export` — add if not already present (imports: only the missing names, after the last import in the same scope)
 - `case` branches — merge by pattern

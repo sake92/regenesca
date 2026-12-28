@@ -29,7 +29,7 @@ The merge looks roughly as follows:
 - same-named `object` -> merge their contents
 - same-named `package object` -> merge their contents
 - `extension` with the same param types and at least one common method -> merge their contents
-- same-named `enum` -> overwrite it completely
+- same-named `enum` -> merge like a `class`; `case`s are matched by name, new ones go in their generated position
 - same-named `type` -> overwrite it completely
 - same-named `val`/`var` -> overwrite it completely
 - `export` is added if a same one doesn't exist
@@ -54,7 +54,7 @@ The generator will not change it, and will not add its own version next to it.
 On a `class` it means that no members or params are added either.  
 Above the `package` clause, at the top of a file, it keeps the whole file.
 
-Single params can't be marked, mark the whole `class` or `def`. Same for the `case`s of an `enum` that is changed.
+Single params can't be marked, mark the whole `class` or `def`.
 You get an error if a comment can't be respected.
 
 ### Changed `def` signatures

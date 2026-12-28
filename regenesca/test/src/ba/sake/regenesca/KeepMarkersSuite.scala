@@ -184,11 +184,11 @@ class P(a: Int)""",
 
   test("should fail when the code around the kept one is overwritten") {
     checkFails(
-      """enum E {
+      """given A with {
   // regenesca: keep
-  case A
+  def a = 1
 }""",
-      """enum E { case A(x: Int) }""",
+      """given A with { def a = 2 }""",
       "Mark that definition instead"
     )
   }

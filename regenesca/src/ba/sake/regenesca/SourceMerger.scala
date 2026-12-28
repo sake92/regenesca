@@ -204,7 +204,7 @@ class SourceMerger(
         overwritingEnumsMap.get(e1.name.value) match {
           case Some(e2) =>
             usedOverwritingStats += e2
-            replaceStat(e1, e2)
+            patchEnum(e1, e2)
           case None =>
             List.empty
         }
@@ -212,85 +212,13 @@ class SourceMerger(
         overwritingClassesMap.get(c1.name.value) match {
           case Some(c2) =>
             usedOverwritingStats += c2
-            var usedOverwritingParamClauses: Set[Term.ParamClause] = Set.empty
-            val overwrittenParamClauses =
-              c1.ctor.paramClauses.zipWithIndex.flatMap { case (paramClause1, i) =>
-                c2.ctor.paramClauses.lift(i) match {
-                  case Some(generatedParamClause) =>
-                    usedOverwritingParamClauses += generatedParamClause
-                    val paramClause2 = mergeParamAnnots(paramClause1.values, generatedParamClause)
-                    val overwritingParamsMap = paramClause2.values
-                      .map(p2 => p2.name.value -> p2)
-                      .toMap
-                    var usedOverwritingParams: Set[Term.Param] = Set.empty
-                    val overwriteParamPatches = paramClause1.values.flatMap { param1 =>
-                      overwritingParamsMap.get(param1.name.value) match {
-                        case Some(overwritingParam) =>
-                          usedOverwritingParams += overwritingParam
-                          Option
-                            .when(param1.structure != overwritingParam.structure)(
-                              Patch.replaceTree(param1, overwritingParam.syntax)
-                            )
-                            .toList
-                        case None =>
-                          List.empty
-                      }
-                    }
-                    val newParams = paramClause2.values.filterNot(usedOverwritingParams)
-                    // params with defaults are usually last, so put a new non-default param
-                    // just before the first param that (after merging) has a default
-                    val firstDefaultParam = paramClause1.values.find { param1 =>
-                      overwritingParamsMap.getOrElse(param1.name.value, param1).default.isDefined
-                    }
-                    // the original param that a new one goes before, or None if it goes last
-                    val newParamTargets = newParams.map { p2 =>
-                      val sameOrder = nextInOrder(paramClause2.values, p2)(g =>
-                        paramClause1.values.find(_.name.value == g.name.value)
-                      )
-                      p2 -> sameOrder.orElse(firstDefaultParam.filter(_ => p2.default.isEmpty))
-                    }
-                    val newParamPatches =
-                      if (paramClause1.values.isEmpty) newParams.zipWithIndex.map { case (p2, i) =>
-                        val prefix = if (i == 0) "" else ", "
-                        Patch.addLeft(paramClause1.tokens.last, s"${prefix}${p2.syntax}")
-                      }
-                      else
-                        newParamTargets.map {
-                          case (p2, Some(target)) => Patch.addLeft(target, s"${p2.syntax}, ")
-                          case (p2, None)         => Patch.addRight(paramClause1.values.last, s", ${p2.syntax}")
-                        }
-                    // the merged params, in the order the patches above leave them
-                    val mergedParams = paramClause1.values.flatMap { p1 =>
-                      newParamTargets.collect { case (p2, Some(target)) if target eq p1 => p2 } :+
-                        overwritingParamsMap.getOrElse(p1.name.value, p1)
-                    } ++ newParamTargets.collect { case (p2, None) => p2 }
-                    def defaultsLast(params: List[Term.Param]): Boolean =
-                      params.dropWhile(_.default.isEmpty).forall(_.default.isDefined)
-                    if (paramClause1.mod.isEmpty && defaultsLast(paramClause2.values) && !defaultsLast(mergedParams)) {
-                      // e.g. an existing param got a default: keep the generated defaults-last order
-                      val (withDefault, withoutDefault) = mergedParams.partition(_.default.isDefined)
-                      val reordered = (withoutDefault ++ withDefault).map(_.syntax).mkString("(", ", ", ")")
-                      List(Patch.replaceTree(paramClause1, reordered))
-                    } else overwriteParamPatches ++ newParamPatches
-                  case None =>
-                    List.empty
-                }
-              }
-            val newParamClauses = c2.ctor.paramClauses.filterNot(usedOverwritingParamClauses)
-            val paramClauses = overwrittenParamClauses ++ newParamClauses.map { paramClause2 =>
-              Patch.addRight(c1.ctor.paramClauses.last.tokens.last, s"${paramClause2.syntax}")
-            }
             val mergedTemplStats =
               patchStats(c1.tokens.last, c1.templ.body.tokens.nonEmpty, c1.templ.stats, c2.templ.stats)
-            val ctorModsPatches =
-              c1.ctor.paramClauses.headOption.toList.flatMap { firstClause =>
-                patchMods(c1.ctor.mods, c2.ctor.mods, firstClause.tokens.head, prefix = " ")
-              }
             // new parent types go after the new param clauses, both are added after the same token
             patchMods(c1.mods, c2.mods, c1.tokens.find(_.is[Token.KwClass]).get) ++
               patchTypeParamAnnots(c1.tparamClause, c2.tparamClause) ++
-              mergedTemplStats ++ paramClauses ++ ctorModsPatches ++
-              patchParentTypes(classHeaderEnd(c1), c1.templ, c2.templ)
+              mergedTemplStats ++ patchCtor(lastToken(c1.name, c1.tparamClause), c1.ctor, c2.ctor) ++
+              patchParentTypes(headerEnd(c1.name, c1.tparamClause, c1.ctor), c1.templ, c2.templ)
           case None =>
             List.empty
         }
@@ -566,6 +494,240 @@ class SourceMerger(
   }
 
   /** Updates type arguments of the matching parent types and adds the missing ones. */
+  private def patchEnum(e1: Defn.Enum, e2: Defn.Enum)(implicit keepMarkers: KeepMarkers): List[Patch] = {
+    val header = headerEnd(e1.name, e1.tparamClause, e1.ctor)
+    // without the original cases there is nothing to merge them with
+    val hasCases = e1.templ.stats.exists(isEnumCase)
+    val casePatches = if (hasCases) patchEnumCases(e1.templ.stats, e2.templ.stats) else List.empty
+    val otherStats = e2.templ.stats.filterNot(s => hasCases && isEnumCase(s))
+    // the patches of the same token are applied in this order
+    patchMods(e1.mods, e2.mods, e1.tokens.find(_.is[Token.KwEnum]).get) ++
+      patchTypeParamAnnots(e1.tparamClause, e2.tparamClause) ++
+      patchCtor(lastToken(e1.name, e1.tparamClause), e1.ctor, e2.ctor) ++
+      patchParentTypes(header, e1.templ, e2.templ) ++
+      patchDerives(header, e1.templ, e2.templ) ++
+      casePatches ++
+      patchStats(e1.tokens.last, e1.templ.body.tokens.nonEmpty, e1.templ.stats, otherStats)
+  }
+
+  private def patchDerives(headerEnd: Token, original: Template, generated: Template): List[Patch] = {
+    val existing = original.derives.map(normalizedSyntax).toSet
+    val added = generated.derives.filterNot(d => existing(normalizedSyntax(d))).map(_.syntax).mkString(", ")
+    if (added.isEmpty) List.empty
+    else
+      original.derives.lastOption match {
+        case Some(last) => List(Patch.addRight(last.tokens.last, s", $added"))
+        case None =>
+          List(Patch.addRight(original.inits.lastOption.fold(headerEnd)(_.tokens.last), s" derives $added"))
+      }
+  }
+
+  private def isEnumCase(stat: Stat): Boolean = stat.is[Defn.EnumCase] || stat.is[Defn.RepeatedEnumCase]
+
+  /** One name of an enum: `case A, B` has two.
+    *
+    * @param tree
+    *   the name in a `case A, B`, else the whole `case A(x: Int)`
+    */
+  private case class EnumSlot(name: String, tree: Tree, stat: Stat) {
+    def isRepeated: Boolean = stat.is[Defn.RepeatedEnumCase]
+    def isPlain: Boolean = stat match {
+      case c: Defn.EnumCase =>
+        c.tparamClause.values.isEmpty && c.ctor.paramClauses.isEmpty && c.inits.isEmpty && c.mods.isEmpty
+      case c: Defn.RepeatedEnumCase => c.mods.isEmpty
+      case _                        => false
+    }
+    def syntax: String = if (isRepeated) s"case ${tree.syntax}" else tree.syntax
+  }
+
+  private def enumSlots(stats: List[Stat]): List[EnumSlot] = stats.flatMap {
+    case c: Defn.EnumCase         => List(EnumSlot(c.name.value, c, c))
+    case c: Defn.RepeatedEnumCase => c.cases.map(name => EnumSlot(name.value, name, c))
+    case _                        => List.empty
+  }
+
+  /** Cases are matched by name. New ones go in their generated position, because the order is visible in `ordinal` and
+    * `values`.
+    */
+  private def patchEnumCases(originalStats: List[Stat], generatedStats: List[Stat])(implicit
+      keepMarkers: KeepMarkers
+  ): List[Patch] = {
+    val originals = enumSlots(originalStats)
+    val generateds = enumSlots(generatedStats)
+    val originalByName = originals.map(o => o.name -> o).toMap
+    val generatedByName = generateds.map(g => g.name -> g).toMap
+    val originalByTree = originals.map(o => o.tree -> o).toMap[Tree, EnumSlot]
+
+    // new cases by the original they go before, or None if they go last
+    val added = generateds
+      .filterNot(g => originalByName.contains(g.name))
+      .map { g =>
+        val next = nextInOrder[Tree](generateds.map(_.tree), g.tree) { tree =>
+          generateds.find(_.tree eq tree).flatMap(s => originalByName.get(s.name)).map(_.tree)
+        }
+        next.map(originalByTree) -> g
+      }
+    def addedBefore(original: EnumSlot): List[EnumSlot] = added.collect { case (Some(o), g) if o eq original => g }
+    val addedLast = added.collect { case (None, g) => g }
+
+    /** Lines of cases, with the plain ones next to each other in the same line */
+    def lines(slots: List[EnumSlot], column: Int): List[String] = slots
+      .foldLeft(List.empty[List[EnumSlot]]) {
+        case (group :: rest, slot) if slot.isPlain && group.forall(_.isPlain) => (group :+ slot) :: rest
+        case (groups, slot)                                                 => List(slot) :: groups
+      }
+      .reverse
+      .map {
+        case List(slot) if !slot.isRepeated => indent(slot.tree, column).drop(column)
+        case List(slot)                     => slot.stat.asInstanceOf[Defn.RepeatedEnumCase].mods.map(_.syntax + " ").mkString + slot.syntax
+        case group                          => group.map(s => nameSyntax(s)).mkString("case ", ", ", "")
+      }
+    def nameSyntax(slot: EnumSlot): String = slot.tree match {
+      case c: Defn.EnumCase => c.name.syntax
+      case name             => name.syntax
+    }
+
+    val lastStat = originals.last.stat
+    originalStats.filter(isEnumCase).flatMap { stat =>
+      val slots = originals.filter(_.stat eq stat)
+      val column = stat.pos.startColumn
+      val newLine = "\n" + " " * column
+      val last = if (stat eq lastStat) addedLast else List.empty
+      // a name of `case A, B` that got params or a parent needs its own `case`
+      val upgraded = slots.filter(o => o.isRepeated && generatedByName.get(o.name).exists(g => !g.isRepeated && !g.isPlain))
+
+      def beforeStat(cases: List[EnumSlot]): List[Patch] =
+        if (cases.isEmpty) List.empty
+        else {
+          val anchor = startWithComments(stat)
+          List(Patch.addLeft(anchor, lines(cases, column).mkString("", newLine, newLine)))
+        }
+      def afterStat(cases: List[EnumSlot]): List[Patch] =
+        lines(cases, column).map(line => Patch.addRight(endOfLine(stat), newLine + line))
+
+      if (keepMarkers.isKept(stat)) beforeStat(slots.flatMap(addedBefore)) ++ afterStat(last)
+      else if (upgraded.nonEmpty || slots.drop(1).flatMap(addedBefore).exists(!_.isPlain)) {
+        // must be split
+        val merged = slots.flatMap { o =>
+          addedBefore(o) :+ (if (upgraded.contains(o)) generatedByName(o.name) else o)
+        } ++ last
+        List(Patch.replaceTree(stat, lines(merged, column).mkString(newLine)))
+      } else if (slots.head.isRepeated) {
+        // new plain cases can go in the same line, others before or after it
+        val first = addedBefore(slots.head)
+        val firstPlain = first.drop(first.lastIndexWhere(!_.isPlain) + 1)
+        val firstOther = first.dropRight(firstPlain.size)
+        val inLine = slots.tail.map(o => o -> addedBefore(o))
+        val (lastPlain, lastOther) = last.span(_.isPlain)
+        val annotPatches = stat match {
+          case c1: Defn.RepeatedEnumCase =>
+            generatedStats
+              .collectFirst { case c2: Defn.RepeatedEnumCase if c2.cases.exists(c => slots.exists(_.name == c.value)) => c2 }
+              .toList
+              .flatMap(c2 => patchAnnots(c1.mods, c2.mods, c1.tokens.find(_.is[Token.KwCase]).get))
+          case _ => List.empty
+        }
+        annotPatches ++
+          beforeStat(firstOther) ++
+          ((slots.head -> firstPlain) :: inLine).flatMap { case (o, cases) =>
+            cases.map(g => Patch.addLeft(o.tree.tokens.head, nameSyntax(g) + ", "))
+          } ++
+          lastPlain.map(g => Patch.addRight(slots.last.tree.tokens.last, ", " + nameSyntax(g))) ++
+          afterStat(lastOther)
+      } else {
+        val replaced = generatedByName.get(slots.head.name).toList.flatMap {
+          case g if !g.isRepeated => replaceStat(stat, g.stat)
+          case g if slots.head.isPlain || stat.asInstanceOf[Defn.EnumCase].inits.isEmpty && isParamless(stat) => List.empty
+          case g => List(Patch.replaceTree(stat, g.syntax))
+        }
+        replaced ++ beforeStat(addedBefore(slots.head)) ++ afterStat(last)
+      }
+    }
+  }
+
+  private def isParamless(stat: Stat): Boolean = stat match {
+    case c: Defn.EnumCase => c.tparamClause.values.isEmpty && c.ctor.paramClauses.isEmpty
+    case _                => true
+  }
+
+  /** @param nameEnd
+    *   last token before the constructor
+    */
+  private def patchCtor(nameEnd: Token, original: Ctor.Primary, generated: Ctor.Primary): List[Patch] = {
+    var usedOverwritingParamClauses: Set[Term.ParamClause] = Set.empty
+    val overwrittenParamClauses =
+      original.paramClauses.zipWithIndex.flatMap { case (paramClause1, i) =>
+        generated.paramClauses.lift(i) match {
+          case Some(generatedParamClause) =>
+            usedOverwritingParamClauses += generatedParamClause
+            val paramClause2 = mergeParamAnnots(paramClause1.values, generatedParamClause)
+            val overwritingParamsMap = paramClause2.values
+              .map(p2 => p2.name.value -> p2)
+              .toMap
+            var usedOverwritingParams: Set[Term.Param] = Set.empty
+            val overwriteParamPatches = paramClause1.values.flatMap { param1 =>
+              overwritingParamsMap.get(param1.name.value) match {
+                case Some(overwritingParam) =>
+                  usedOverwritingParams += overwritingParam
+                  Option
+                    .when(param1.structure != overwritingParam.structure)(
+                      Patch.replaceTree(param1, overwritingParam.syntax)
+                    )
+                    .toList
+                case None =>
+                  List.empty
+              }
+            }
+            val newParams = paramClause2.values.filterNot(usedOverwritingParams)
+            // params with defaults are usually last, so put a new non-default param
+            // just before the first param that (after merging) has a default
+            val firstDefaultParam = paramClause1.values.find { param1 =>
+              overwritingParamsMap.getOrElse(param1.name.value, param1).default.isDefined
+            }
+            // the original param that a new one goes before, or None if it goes last
+            val newParamTargets = newParams.map { p2 =>
+              val sameOrder = nextInOrder(paramClause2.values, p2)(g =>
+                paramClause1.values.find(_.name.value == g.name.value)
+              )
+              p2 -> sameOrder.orElse(firstDefaultParam.filter(_ => p2.default.isEmpty))
+            }
+            val newParamPatches =
+              if (paramClause1.values.isEmpty) newParams.zipWithIndex.map { case (p2, i) =>
+                val prefix = if (i == 0) "" else ", "
+                Patch.addLeft(paramClause1.tokens.last, s"${prefix}${p2.syntax}")
+              }
+              else
+                newParamTargets.map {
+                  case (p2, Some(target)) => Patch.addLeft(target, s"${p2.syntax}, ")
+                  case (p2, None)         => Patch.addRight(paramClause1.values.last, s", ${p2.syntax}")
+                }
+            // the merged params, in the order the patches above leave them
+            val mergedParams = paramClause1.values.flatMap { p1 =>
+              newParamTargets.collect { case (p2, Some(target)) if target eq p1 => p2 } :+
+                overwritingParamsMap.getOrElse(p1.name.value, p1)
+            } ++ newParamTargets.collect { case (p2, None) => p2 }
+            def defaultsLast(params: List[Term.Param]): Boolean =
+              params.dropWhile(_.default.isEmpty).forall(_.default.isDefined)
+            if (paramClause1.mod.isEmpty && defaultsLast(paramClause2.values) && !defaultsLast(mergedParams)) {
+              // e.g. an existing param got a default: keep the generated defaults-last order
+              val (withDefault, withoutDefault) = mergedParams.partition(_.default.isDefined)
+              val reordered = (withoutDefault ++ withDefault).map(_.syntax).mkString("(", ", ", ")")
+              List(Patch.replaceTree(paramClause1, reordered))
+            } else overwriteParamPatches ++ newParamPatches
+          case None =>
+            List.empty
+        }
+      }
+    val newParamClauses = generated.paramClauses.filterNot(usedOverwritingParamClauses)
+    val paramClauses = overwrittenParamClauses ++ newParamClauses.map { paramClause2 =>
+      Patch.addRight(original.paramClauses.lastOption.fold(nameEnd)(_.tokens.last), s"${paramClause2.syntax}")
+    }
+    val modsPatches = original.paramClauses.headOption.toList.flatMap { firstClause =>
+      patchMods(original.mods, generated.mods, firstClause.tokens.head, prefix = " ")
+    }
+    paramClauses.toList ++ modsPatches
+  }
+
   private def patchParentTypes(headerEnd: Token, original: Template, generated: Template): List[Patch] = {
     def constructorKey(init: Init): String = init.tpe match {
       case Type.Apply(constructor, _) => constructor.structure
@@ -960,8 +1122,8 @@ class SourceMerger(
   private def lastToken(trees: Tree*): Token =
     trees.flatMap(_.tokens.lastOption).last
 
-  private def classHeaderEnd(c: Defn.Class): Token =
-    lastToken(List(c.name, c.tparamClause) ++ c.ctor.mods ++ c.ctor.paramClauses: _*)
+  private def headerEnd(name: Type.Name, typeParams: Type.ParamClause, ctor: Ctor.Primary): Token =
+    lastToken(List(name, typeParams) ++ ctor.mods ++ ctor.paramClauses: _*)
 
   @tailrec
   private def patchTerms(
