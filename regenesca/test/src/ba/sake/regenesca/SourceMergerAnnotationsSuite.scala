@@ -152,4 +152,17 @@ class SourceMergerAnnotationsSuite extends BaseSuite {
       "trait T { @c(n = 3, d = 2) given a: Long }"
     )
   }
+
+  test("should not duplicate context bounds of given type params") {
+    checkMerge(
+      """object O { given [T: JsonRW]: JsonRW[Page[T]] = old }""",
+      """object O { given [T: JsonRW]: JsonRW[Page[T]] = JsonRW.derived }""",
+      """object O { given [T: JsonRW]: JsonRW[Page[T]] = JsonRW.derived }"""
+    )
+    checkMerge(
+      """object O { inline given a[@mine T >: L <: H: Ord]: X[T] = old }""",
+      """object O { inline given a[T >: L <: H: Ord]: X[T] = x }""",
+      """object O { inline given a[@mine T >: L <: H: Ord]: X[T] = x }"""
+    )
+  }
 }

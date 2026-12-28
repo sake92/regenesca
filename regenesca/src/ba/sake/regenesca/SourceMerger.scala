@@ -708,7 +708,15 @@ class SourceMerger(
     generated.copy(values = generated.values.map { p2 =>
       original.values
         .find(_.name.value == p2.name.value)
-        .fold(p2)(p1 => p2.copy(mods = mergeModAnnots(p1.mods, p2.mods)))
+        .fold(p2) { p1 =>
+          // all arguments, so that the overload without the deprecated bounds is used: that one duplicates them
+          p2.copy(
+            mods = mergeModAnnots(p1.mods, p2.mods),
+            name = p2.name,
+            tparamClause = p2.tparamClause,
+            bounds = p2.bounds
+          )
+        }
     })
 
   private def mergeGroupAnnots(
