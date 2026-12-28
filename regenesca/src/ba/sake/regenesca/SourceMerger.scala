@@ -73,22 +73,8 @@ class SourceMerger(
     val overwritingImports = overwritingStats.collect { case i2: Import =>
       i2
     }
-    val overwritingValsMap = overwritingStats
-      .collect { case v2: Defn.Val => v2 }
-      .flatMap { v =>
-        v.pats.headOption.collect { case p: Pat.Var =>
-          p.name.value -> v
-        }
-      }
-      .toMap
-    val overwritingVarsMap = overwritingStats
-      .collect { case v2: Defn.Var => v2 }
-      .flatMap { v =>
-        v.pats.headOption.collect { case p: Pat.Var =>
-          p.name.value -> v
-        }
-      }
-      .toMap
+    val overwritingValsMap = overwritingStats.collect { case v2: Defn.Val => patsKey(v2.pats, v2) -> v2 }.toMap
+    val overwritingVarsMap = overwritingStats.collect { case v2: Defn.Var => patsKey(v2.pats, v2) -> v2 }.toMap
     val overwritingDefsMap = overwritingStats.collect { case d2: Defn.Def =>
       d2
     }
@@ -154,13 +140,11 @@ class SourceMerger(
             List.empty
           case None => List.empty
         }
+      case e1: Export =>
+        usedOverwritingStats ++= overwritingStats.filter(e2 => e2.is[Export] && e2.structure == e1.structure)
+        List.empty
       case v1: Defn.Val =>
-        val v1Name = v1.pats.headOption
-          .collect { case p: Pat.Var =>
-            p.name.value
-          }
-          .getOrElse("")
-        overwritingValsMap.get(v1Name) match {
+        overwritingValsMap.get(patsKey(v1.pats, v1)) match {
           case Some(v2) =>
             usedOverwritingStats += v2
             replaceStat(v1, v2)
@@ -168,12 +152,7 @@ class SourceMerger(
             List.empty
         }
       case v1: Defn.Var =>
-        val v1Name = v1.pats.headOption
-          .collect { case p: Pat.Var =>
-            p.name.value
-          }
-          .getOrElse("")
-        overwritingVarsMap.get(v1Name) match {
+        overwritingVarsMap.get(patsKey(v1.pats, v1)) match {
           case Some(v2) =>
             usedOverwritingStats += v2
             replaceStat(v1, v2)
@@ -746,12 +725,33 @@ class SourceMerger(
     )
   }
 
-  private def mergeTemplateAnnots(original: Template, generated: Template): Template = {
-    val stats = generated.body.stats.map { s2 =>
-      original.body.stats
-        .find(s1 => statKey(s1).isDefined && statKey(s1) == statKey(s2))
-        .fold(s2)(mergeStatAnnots(_, s2))
+  private def mergeStatsAnnots(original: List[Stat], generated: List[Stat]): List[Stat] = {
+    val originalExtensions = original.collect { case e1: Defn.ExtensionGroup => e1 }
+    generated.map {
+      case e2: Defn.ExtensionGroup =>
+        val pairedExtensions = pairExtensions(originalExtensions, List(e2)).map(_.original)
+        if (pairedExtensions.isEmpty) e2 else mergeExtensionAnnots(pairedExtensions, e2)
+      case s2 =>
+        original.find(s1 => statKey(s1).isDefined && statKey(s1) == statKey(s2)).fold(s2)(mergeStatAnnots(_, s2))
     }
+  }
+
+  private def mergeExtensionAnnots(
+      original: List[Defn.ExtensionGroup],
+      generated: Defn.ExtensionGroup
+  ): Defn.ExtensionGroup = {
+    val stats = mergeStatsAnnots(original.flatMap(extensionStats), extensionStats(generated))
+    val body = generated.body match {
+      case block: Term.Block => block.copy(stats = stats)
+      case _                 => stats.head
+    }
+    val paramClauseGroup =
+      mergeGroupAnnots(original.head.paramClauseGroup.toList, generated.paramClauseGroup.toList).headOption
+    keepIfSame(generated, generated.copy(paramClauseGroup = paramClauseGroup, body = body))
+  }
+
+  private def mergeTemplateAnnots(original: Template, generated: Template): Template = {
+    val stats = mergeStatsAnnots(original.body.stats, generated.body.stats)
     generated.copy(
       earlyClause = generated.earlyClause,
       inits = generated.inits,
@@ -777,6 +777,13 @@ class SourceMerger(
           body = s2.body
         )
       case (s1: Decl.Def, s2: Decl.Def) =>
+        s2.copy(
+          mods = mergeModAnnots(s1.mods, s2.mods),
+          name = s2.name,
+          paramClauseGroups = mergeGroupAnnots(s1.paramClauseGroups, s2.paramClauseGroups),
+          decltpe = s2.decltpe
+        )
+      case (s1: Decl.Given, s2: Decl.Given) =>
         s2.copy(
           mods = mergeModAnnots(s1.mods, s2.mods),
           name = s2.name,
@@ -855,16 +862,25 @@ class SourceMerger(
     if (tree.structure == copy.structure) tree else copy
 
   private def isDecl(stat: Stat): Boolean = stat match {
-    case _: Decl.Val | _: Decl.Var | _: Decl.Def | _: Decl.Type => true
-    case _                                                      => false
+    case _: Decl.Val | _: Decl.Var | _: Decl.Def | _: Decl.Type | _: Decl.Given => true
+    case _                                                                      => false
+  }
+
+  /** The first name for `val a = 1`, all the names for `val (a, b) = c`, and the whole definition when there are none.
+    */
+  private def patsKey(pats: List[Pat], definition: Stat): String = pats match {
+    case (p: Pat.Var) :: _ => p.name.value
+    case _ =>
+      val names = pats.flatMap(_.collect { case p: Pat.Var => p.name.value })
+      if (names.isEmpty) definition.structure else names.sorted.mkString("(", ",", ")")
   }
 
   /** Tells which definitions of the same scope are the same one. */
   private def statKey(stat: Stat): Option[String] = {
     def patKey(pats: List[Pat]): String = pats.map(_.syntax).mkString(",")
     Some(stat).collect {
-      case s: Defn.Val              => s"val:${patKey(s.pats)}"
-      case s: Defn.Var              => s"var:${patKey(s.pats)}"
+      case s: Defn.Val              => s"val:${patsKey(s.pats, s)}"
+      case s: Defn.Var              => s"var:${patsKey(s.pats, s)}"
       case s: Defn.Def              => s"def:${defSignatureKey(s)}"
       case s: Defn.Type             => s"type:${s.name.value}"
       case s: Defn.EnumCase         => s"case:${s.name.value}"
@@ -872,6 +888,7 @@ class SourceMerger(
       case s: Decl.Val              => s"abstract val:${patKey(s.pats)}"
       case s: Decl.Var              => s"abstract var:${patKey(s.pats)}"
       case s: Decl.Type             => s"abstract type:${s.name.value}"
+      case s: Decl.Given            => s"abstract given:${s.name.value}"
       case s: Decl.Def =>
         s"abstract def:${s.name.value}${paramTypesKey(s.paramClauseGroups.flatMap(_.paramClauses))}"
     }

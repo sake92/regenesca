@@ -109,4 +109,12 @@ class UserController {
     val result2 = sourceMerger.merge(result1.parse[Source].get, generated)
     assertEqStructure(result2, generated)
   }
+
+  test("should not duplicate exports") {
+    checkMerge(
+      "object O { export a.b; export mine.c }",
+      "object O { export a.b; export a.d }",
+      "object O { export a.b; export mine.c; export a.d }"
+    )
+  }
 }

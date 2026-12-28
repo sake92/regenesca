@@ -36,4 +36,12 @@ class SourceMergerGivensSuite extends BaseSuite {
     val result2 = sourceMerger.merge(result1.parse[Source].get, original)
     assertEqStructure(result2, original)
   }
+
+  test("should overwrite abstract givens") {
+    checkMerge(
+      "trait T { given a: Int; given mine: Int }",
+      "trait T { given a: Long; given b: Int }",
+      "trait T { given a: Long; given mine: Int; given b: Int }"
+    )
+  }
 }

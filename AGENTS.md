@@ -37,13 +37,13 @@ Merge rules:
 - `extension` — match by param types and at least one common method name; merge members
 - `class`/`object`/`package object`/`trait` — merge member bodies recursively; add missing modifiers and parent types (when the user already has parents, a missing first generated parent is not added, it could be a replaced superclass)
 - annotations (on definitions, params, type params, enum cases) — match by type; overwrite generated arguments (by name or position), keep the others, also when the definition itself is overwritten; repeated annotations match only as a whole
-- abstract `def`/`val`/`var`/`type` — match like the concrete ones; overwrite
+- abstract `def`/`val`/`var`/`type`/`given` — match like the concrete ones; overwrite
 - secondary constructor — match by param types; keep (or overwrite if `mergeDefBodies=false`)
 - `def` — match by full signature, then by unique name (`DefMatchStrategy.BySignature` turns the latter off, so a changed signature is added as an overload); merge bodies (or overwrite if `mergeDefBodies=false`)
-- `val`/`var` — match by name; overwrite
+- `val`/`var` — match by name (patterns by all bound names); overwrite
 - `enum`/`type` — overwrite entirely
 - `given` — match by composite key; overwrite
-- `import` — add if not already present
+- `import`/`export` — add if not already present
 - `case` branches — merge by pattern
 - Expressions inside method bodies are preserved (not managed)
 - User-added members not in generated source are left untouched

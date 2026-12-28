@@ -32,6 +32,8 @@ The merge looks roughly as follows:
 - same-named `enum` -> overwrite it completely
 - same-named `type` -> overwrite it completely
 - same-named `val`/`var` -> overwrite it completely
+- `export` is added if a same one doesn't exist
+- `val (a, b) = ..` is matched by all of its names
 - same `def` -> merge internally OR overwrite it completely (`mergeDefBodies`)
 - `class`/`object`/`trait` modifiers and parent types are added if missing
 - annotations are merged by argument, wherever they are: the generated arguments are overwritten, the arguments and annotations you added are kept

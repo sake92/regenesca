@@ -131,4 +131,25 @@ class SourceMergerAnnotationsSuite extends BaseSuite {
       "trait T { def a(x: Int): Int; def a(x: Long): Int }"
     )
   }
+
+  test("should merge annotations of extensions inside overwritten definitions") {
+    checkMerge(
+      "object O { given a: A with { extension (@mine s: String) @c(n = 1, d = 2) def b = 1 } }",
+      "object O { given a: A with { extension (s: String) { @c(n = 3) def b = 2; def d = 2 } } }",
+      "object O { given a: A with { extension (@mine s: String) { @c(n = 3, d = 2) def b = 2; def d = 2 } } }"
+    )
+    checkMerge(
+      "enum E { case A; extension (s: String) @mine def b = 1 }",
+      "enum E { case A; extension (s: String) def b = 2 }",
+      "enum E { case A; extension (s: String) @mine def b = 2 }"
+    )
+  }
+
+  test("should merge annotations of abstract givens") {
+    checkMerge(
+      "trait T { @c(n = 1, d = 2) given a: Int }",
+      "trait T { @c(n = 3) given a: Long }",
+      "trait T { @c(n = 3, d = 2) given a: Long }"
+    )
+  }
 }

@@ -68,4 +68,30 @@ class SourceMergerValsVarsSuite extends BaseSuite {
     val result = sourceMerger.merge(first, generated)
     assertEqStructure(result, generated)
   }
+
+  test("should overwrite pattern vals and vars that bind the same names") {
+    checkMerge(
+      "object O { val (a, b) = (1, 2); var User(c, _) = u }",
+      "object O { val (a, b) = (3, 4); var User(c, _) = v }",
+      "object O { val (a, b) = (3, 4); var User(c, _) = v }"
+    )
+    checkMerge(
+      "object O { val (a, b) = (1, 2) }",
+      "object O { val (c, d) = (3, 4) }",
+      "object O { val (a, b) = (1, 2); val (c, d) = (3, 4) }"
+    )
+    checkMerge(
+      "object O { def f = { val (a, b) = x; a } }",
+      "object O { def f = { val (a, b) = y; b } }",
+      "object O { def f = { val (a, b) = y; a } }"
+    )
+  }
+
+  test("should not duplicate vals without names") {
+    checkMerge(
+      "object O { val _ = f() }",
+      "object O { val _ = f(); val _ = g() }",
+      "object O { val _ = f(); val _ = g() }"
+    )
+  }
 }
