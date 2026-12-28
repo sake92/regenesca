@@ -1144,7 +1144,7 @@ class SourceMerger(
           List.empty
         }
       case (t1: Term.Apply, t2: Term.Block) =>
-        wrapInBlock(t1, t2.stats.filter(s => isStructuralTerm(s) || !s.is[Term]))
+        wrapInBlock(t1, withoutResult(t2.stats).filter(s => isStructuralTerm(s) || !s.is[Term]))
       case (t1: Term.PartialFunction, t2: Term.PartialFunction) =>
         patchCases(origSourceLastToken, hasBody, t1.cases, t2.cases)
       case (t1: Term.For, t2: Term.For) =>
@@ -1169,7 +1169,7 @@ class SourceMerger(
 
   /* Merge block contents: dispatch structural terms (ForYield, For, PartialFunction, Block) to
    * patchTerms, and def-level stats (Val, Def, etc.) to patchStats.
-   * Terms are matched positionally; new generated structural terms are appended. */
+   * Terms are matched positionally. New generated structural terms are added, but never after the user's result. */
   private def mergeBlockTerms(
       origSourceLastToken: Token,
       hasBody: Boolean,
@@ -1198,9 +1198,19 @@ class SourceMerger(
       }
     }
 
-    // Append new unmatched structural terms after last original term (or last original stat)
-    val unmatchedGenTerms = genTerms.filterNot(matchedGenTerms.result())
-    if (unmatchedGenTerms.nonEmpty) {
+    def startWithMarker(stat: Stat): Token = keepMarkers.commentOf(stat).getOrElse(stat.tokens.head)
+    // the last expression is the result, so the user's one replaces the generated one
+    val originalResult = originalBlock.stats.lastOption.filter(_.is[Term])
+    val unmatchedGenTerms =
+      (if (originalResult.isEmpty) genTerms else withoutResult(generatedBlock.stats).filter(isStructuralTerm))
+        .filterNot(matchedGenTerms.result())
+    val beforeResultPatches = originalResult.toList.flatMap { result =>
+      val start = startWithMarker(result)
+      val column = start.pos.startColumn
+      unmatchedGenTerms.map(t => Patch.addLeft(start, indent(t, column).drop(column) + "\n" + " " * column))
+    }
+    // without a result they go after the last original term (or last original stat)
+    if (originalResult.isEmpty) {
       val insertionPoint = origTerms.lastOption.orElse(originalBlock.stats.lastOption)
       insertionPoint.foreach { ref =>
         unmatchedGenTerms.foreach { term =>
@@ -1215,11 +1225,13 @@ class SourceMerger(
     val insertBefore = originalBlock.stats
       .find(!_.is[Import])
       .orElse(originalBlock.stats.headOption)
-      .map(stat => keepMarkers.commentOf(stat).getOrElse(stat.tokens.head))
+      .map(startWithMarker)
     insertBefore match {
       case Some(_) =>
         termPatches.result() ++
-          patchStats(origSourceLastToken, hasBody, origDefs, genDefs, insertNewDefinitionsBefore = insertBefore)
+          patchStats(origSourceLastToken, hasBody, origDefs, genDefs, insertNewDefinitionsBefore = insertBefore) ++
+          // after the definitions, because they can use them
+          beforeResultPatches
       case None =>
         fillEmptyBlock(originalBlock, generatedBlock.stats.filter(s => isStructuralTerm(s) || !s.is[Term]))
     }
@@ -1231,19 +1243,19 @@ class SourceMerger(
     case _                                                                        => false
   }
 
-  /** Turns an expression like `foo()` into a block, with new definitions before it. */
+  private def withoutResult(stats: List[Stat]): List[Stat] =
+    if (stats.lastOption.exists(_.is[Term])) stats.dropRight(1) else stats
+
+  /** Turns an expression like `foo()` into a block, with new stats before it. */
   private def wrapInBlock(expression: Term, newStats: List[Stat]): List[Patch] =
     if (newStats.isEmpty) List.empty
     else {
       val first = expression.tokens.head
       val indentation = lineBefore(first).takeWhile(_ == ' ').length
-      def indented(stats: List[Stat]): String =
-        stats.map(s => "\n" + indent(s, indentation + 2)).mkString
-      // same as when merging blocks, new structural terms go last
-      val (newTerms, newDefs) = newStats.partition(isStructuralTerm)
+      val before = newStats.map(s => "\n" + indent(s, indentation + 2)).mkString
       List(
-        Patch.addLeft(first, "{" + indented(newDefs) + "\n" + " " * (indentation + 2)),
-        Patch.addRight(expression.tokens.last, indented(newTerms) + "\n" + " " * indentation + "}")
+        Patch.addLeft(first, "{" + before + "\n" + " " * (indentation + 2)),
+        Patch.addRight(expression.tokens.last, "\n" + " " * indentation + "}")
       )
     }
 
@@ -1258,14 +1270,14 @@ class SourceMerger(
   }
 
   /** Adds a new stat on its own line before an original one and the comments directly above it. */
-  private def addBefore(original: Stat, stat: Stat): Patch = {
+  private def addBefore(original: Tree, tree: Tree): Patch = {
     val anchor = startWithComments(original)
     val column = anchor.pos.startColumn
-    Patch.addLeft(anchor, indent(stat, column).drop(column) + "\n" + " " * column)
+    Patch.addLeft(anchor, indent(tree, column).drop(column) + "\n" + " " * column)
   }
 
   /** First token of the comments directly above the stat (without empty lines), or of the stat itself. */
-  private def startWithComments(stat: Stat): Token = {
+  private def startWithComments(stat: Tree): Token = {
     val before = sourceTokens(stat).takeWhile(_.start < stat.pos.start).filterNot(_.text.trim.isEmpty).reverse.toList
     before
       .zip(before.drop(1).map(_.pos.endLine) :+ -1)
@@ -1278,7 +1290,7 @@ class SourceMerger(
   }
 
   /** Last token of the stat, or of the comment after it in the same line. */
-  private def endOfLine(stat: Stat): Token = {
+  private def endOfLine(stat: Tree): Token = {
     val last = stat.tokens.last
     sourceTokens(stat)
       .dropWhile(_.start < stat.pos.end)
@@ -1560,14 +1572,10 @@ class SourceMerger(
       originalCases: List[Case],
       overwritingCases: List[Case]
   )(implicit keepMarkers: KeepMarkers): List[Patch] = {
-    var usedOverwritingCases: Set[Case] = Set.empty
-    val overwritingCasesMap = overwritingCases.map { c2 =>
-      c2.pat.structure -> c2
-    }.toMap
+    val pairs = pairCases(originalCases, overwritingCases)
     val overwritePatches: List[Patch] = originalCases.flatMap { c1 =>
-      overwritingCasesMap.get(c1.pat.structure) match {
+      pairs.get(c1) match {
         case Some(c2) =>
-          usedOverwritingCases += c2
           if (keepMarkers.isKept(c1)) List.empty
           else if (c1.body.tokens.isEmpty) fillEmptyCase(c1, c2)
           else
@@ -1582,11 +1590,28 @@ class SourceMerger(
           List.empty
       }
     }
-    val newCases = overwritingCases.filterNot(usedOverwritingCases)
+    val originalsByGenerated = pairs.map(_.swap)
+    // nothing after it can be reached
+    val catchAll = originalCases.lastOption.filter(c => c.cond.isEmpty && (c.pat.is[Pat.Wildcard] || c.pat.is[Pat.Var]))
+    val newCases = overwritingCases.filterNot(originalsByGenerated.contains)
     overwritePatches ++ newCases.map { c =>
-      val indentedCase = indent(c, originalCases.last.pos.startColumn)
-      Patch.addRight(originalCases.last, "\n" + indentedCase)
+      nextInOrder(overwritingCases, c)(originalsByGenerated.get).orElse(catchAll) match {
+        case Some(next) => addBefore(next, c)
+        case None =>
+          Patch.addRight(endOfLine(originalCases.last), "\n" + indent(c, originalCases.last.pos.startColumn))
+      }
     }
+  }
+
+  /** Original cases with the generated ones: by pattern and guard, the remaining ones by pattern, in order. */
+  private def pairCases(originals: List[Case], generateds: List[Case]): Map[Case, Case] = {
+    def pairBy(originals: List[Case], generateds: List[Case])(key: Case => String): Map[Case, Case] = {
+      val generatedByKey = generateds.groupBy(key)
+      originals.groupBy(key).toList.flatMap { case (k, cases) => cases.zip(generatedByKey.getOrElse(k, Nil)) }.toMap
+    }
+    val same = pairBy(originals, generateds)(c => c.pat.structure + c.cond.map(_.structure))
+    val used = same.values.toSet
+    same ++ pairBy(originals.filterNot(same.contains), generateds.filterNot(used))(_.pat.structure)
   }
 }
 

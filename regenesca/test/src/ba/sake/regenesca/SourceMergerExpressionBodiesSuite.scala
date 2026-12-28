@@ -84,4 +84,30 @@ class SourceMergerExpressionBodiesSuite extends BaseSuite {
     val expected = "object O {\n  def f = {\n    val a = 1\n    foo()\n  }\n}"
     assertEquals(SourceMerger().merge(original.parse[Source].get, generated.parse[Source].get), expected)
   }
+
+  test("should not add a generated result after the user's one") {
+    checkMerge(
+      "object O { def f = { val a = 1; mine(a) } }",
+      "object O { def f = { val a = 1; for { x <- xs } yield x } }",
+      "object O { def f = { val a = 1; mine(a) } }"
+    )
+    checkMerge(
+      "object O { def f = mine() }",
+      "object O { def f = { val a = 1; for { x <- xs } yield x } }",
+      "object O { def f = { val a = 1; mine() } }"
+    )
+  }
+
+  test("should add other generated for-comprehensions before the user's result") {
+    checkMerge(
+      "object O { def f = { mine() } }",
+      "object O { def f = { val a = 1; for { x <- xs } log(a); gen() } }",
+      "object O { def f = { val a = 1; for { x <- xs } log(a); mine() } }"
+    )
+    checkMerge(
+      "object O { def f = mine() }",
+      "object O { def f = { val a = 1; for { x <- xs } log(a); gen() } }",
+      "object O { def f = { val a = 1; for { x <- xs } log(a); mine() } }"
+    )
+  }
 }

@@ -52,4 +52,29 @@ class VetController() extends SharafController {
     assertEqStructure(result, expected)
   }
 
+  test("should match cases with the same pattern by their guards") {
+    checkMerge(
+      "def f = route { case x if a => mine(1); case x => mine(2) }",
+      "def f = route { case x if a => gen(1); case x if b => gen(3); case x => gen(2) }",
+      "def f = route { case x if a => mine(1); case x if b => gen(3); case x => mine(2) }"
+    )
+    checkMerge(
+      "def f = route { case x if mine => mine(1) }",
+      "def f = route { case x => gen(1) }",
+      "def f = route { case x if mine => mine(1) }"
+    )
+  }
+
+  test("should add new cases before a catch-all") {
+    checkMerge(
+      "def f = route { case A => mine(1); case _ => mine(2) }",
+      "def f = route { case A => gen(1); case B => gen(3); case _ => gen(2) }",
+      "def f = route { case A => mine(1); case B => gen(3); case _ => mine(2) }"
+    )
+    checkMerge(
+      "def f = route { case A => mine(1); case other => mine(2) }",
+      "def f = route { case A => gen(1); case B => gen(3) }",
+      "def f = route { case A => mine(1); case B => gen(3); case other => mine(2) }"
+    )
+  }
 }

@@ -48,7 +48,7 @@ Merge rules:
 - `type` — overwrite entirely
 - `given` — match by name, or by type if anonymous; one without params also by type when it was renamed; overwrite
 - `import`/`export` — add if not already present (imports: only the missing names, after the last import in the same scope)
-- `case` branches — merge by pattern
+- `case` branches — merge by pattern and guard, then by pattern; new ones go in their generated position, and never after a catch-all
 - Expressions inside method bodies are preserved (not managed)
 - User-added members not in generated source are left untouched
 
