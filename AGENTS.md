@@ -35,7 +35,8 @@ The merger builds Scalafix `Patch` operations (replace, add, addGlobalImport) an
 
 Merge rules:
 - `class`/`object`/`trait` — merge member bodies recursively; add missing modifiers and parent types (when the user already has parents, a missing first generated parent is not added, it could be a replaced superclass)
-- annotations on `class`/`object`/`trait`/primary constructor — match by type; overwrite generated arguments (by name or position), keep the others; repeated annotations match only as a whole
+- annotations (on definitions, params, type params, enum cases) — match by type; overwrite generated arguments (by name or position), keep the others, also when the definition itself is overwritten; repeated annotations match only as a whole
+- abstract `def`/`val`/`var`/`type` — match like the concrete ones; overwrite
 - secondary constructor — match by param types; keep (or overwrite if `mergeDefBodies=false`)
 - `def` — match by full signature, then by unique name (`DefMatchStrategy.BySignature` turns the latter off, so a changed signature is added as an overload); merge bodies (or overwrite if `mergeDefBodies=false`)
 - `val`/`var` — match by name; overwrite

@@ -32,7 +32,7 @@ The merge looks roughly as follows:
 - same-named `val`/`var` -> overwrite it completely
 - same `def` -> merge internally OR overwrite it completely (`mergeDefBodies`)
 - `class`/`object`/`trait` modifiers and parent types are added if missing
-- annotations of a `class`/`object`/`trait` are merged by argument: the generated arguments are overwritten, the ones you added are kept
+- annotations are merged by argument, wherever they are: the generated arguments are overwritten, the arguments and annotations you added are kept
 - secondary constructors are matched by param types
 - `import` is added if a same one doesn't exist
 - `case`s are merged by their patterns

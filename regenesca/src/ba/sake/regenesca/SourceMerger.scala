@@ -100,6 +100,7 @@ class SourceMerger(
     val originalDefNameCounts = originalStats.collect { case d1: Defn.Def => d1.name.value }.groupBy(identity).map {
       case (name, names) => name -> names.size
     }
+    val overwritingDecls = overwritingStats.filter(isDecl)
     val overwritingSecondaryCtorsMap = toUniqueMap(
       overwritingStats.collect { case c2: Ctor.Secondary => c2 },
       (c: Ctor.Secondary) => paramTypesKey(c.paramClauses.toList),
@@ -155,7 +156,7 @@ class SourceMerger(
         overwritingValsMap.get(v1Name) match {
           case Some(v2) =>
             usedOverwritingStats += v2
-            Option.when(v1.structure != v2.structure)(Patch.replaceTree(v1, v2.syntax)).toList
+            replaceStat(v1, v2)
           case None =>
             List.empty
         }
@@ -168,7 +169,7 @@ class SourceMerger(
         overwritingVarsMap.get(v1Name) match {
           case Some(v2) =>
             usedOverwritingStats += v2
-            Option.when(v1.structure != v2.structure)(Patch.replaceTree(v1, v2.syntax)).toList
+            replaceStat(v1, v2)
           case None =>
             List.empty
         }
@@ -186,13 +187,14 @@ class SourceMerger(
             if (mergeDefBodies) {
               signaturePatches(d1, d2) match {
                 case Some(patches) =>
-                  patches ++ patchTerms(d1.tokens.last, d1.body.tokens.nonEmpty, d1.body, d2.body)
+                  patchAnnots(d1.mods, d2.mods, d1.tokens.find(_.is[Token.KwDef]).get) ++
+                    patches ++ patchTerms(d1.tokens.last, d1.body.tokens.nonEmpty, d1.body, d2.body)
                 case None =>
                   // the param clauses can't be paired up, so take the new signature and keep the body
-                  List(Patch.replaceTree(d1, d2.copy(body = d1.body).syntax))
+                  replaceStat(d1, d2.copy(body = d1.body))
               }
             } else {
-              Option.when(d1.structure != d2.structure)(Patch.replaceTree(d1, d2.syntax)).toList
+              replaceStat(d1, d2)
             }
           case None =>
             List.empty
@@ -201,9 +203,10 @@ class SourceMerger(
         overwritingSecondaryCtorsMap.get(paramTypesKey(c1.paramClauses.toList)) match {
           case Some(c2) =>
             usedOverwritingStats += c2
-            Option
-              .when(!mergeDefBodies && normalizedSyntax(c1) != normalizedSyntax(c2))(Patch.replaceTree(c1, c2.syntax))
-              .toList
+            if (mergeDefBodies)
+              patchAnnots(c1.mods, c2.mods, c1.tokens.find(_.is[Token.KwDef]).get) ++
+                patchParamAnnots(c1.paramClauses.toList, c2.paramClauses.toList)
+            else replaceStat(c1, c2)
           case None =>
             List.empty
         }
@@ -211,7 +214,7 @@ class SourceMerger(
         overwritingEnumsMap.get(e1.name.value) match {
           case Some(e2) =>
             usedOverwritingStats += e2
-            Option.when(e1.structure != e2.structure)(Patch.replaceTree(e1, e2.syntax)).toList
+            replaceStat(e1, e2)
           case None =>
             List.empty
         }
@@ -223,8 +226,9 @@ class SourceMerger(
             val overwrittenParamClauses =
               c1.ctor.paramClauses.zipWithIndex.flatMap { case (paramClause1, i) =>
                 c2.ctor.paramClauses.lift(i) match {
-                  case Some(paramClause2) =>
-                    usedOverwritingParamClauses += paramClause2
+                  case Some(generatedParamClause) =>
+                    usedOverwritingParamClauses += generatedParamClause
+                    val paramClause2 = mergeParamAnnots(paramClause1.values, generatedParamClause)
                     val overwritingParamsMap = paramClause2.values
                       .map(p2 => p2.name.value -> p2)
                       .toMap
@@ -289,6 +293,7 @@ class SourceMerger(
               }
             // new parent types go after the new param clauses, both are added after the same token
             patchMods(c1.mods, c2.mods, c1.tokens.find(_.is[Token.KwClass]).get) ++
+              patchTypeParamAnnots(c1.tparamClause, c2.tparamClause) ++
               mergedTemplStats ++ paramClauses ++ ctorModsPatches ++
               patchParentTypes(classHeaderEnd(c1), c1.templ, c2.templ)
           case None =>
@@ -299,6 +304,7 @@ class SourceMerger(
           case Some(t2) =>
             usedOverwritingStats += t2
             patchMods(t1.mods, t2.mods, t1.tokens.find(_.is[Token.KwTrait]).get) ++
+              patchTypeParamAnnots(t1.tparamClause, t2.tparamClause) ++
               patchParentTypes(lastToken(t1.name, t1.tparamClause), t1.templ, t2.templ) ++
               patchStats(t1.tokens.last, t1.templ.body.tokens.nonEmpty, t1.templ.stats, t2.templ.stats)
           case None =>
@@ -318,7 +324,7 @@ class SourceMerger(
         overwritingTypesMap.get(t1.name.value) match {
           case Some(t2) =>
             usedOverwritingStats += t2
-            Option.when(t1.structure != t2.structure)(Patch.replaceTree(t1, t2.syntax)).toList
+            replaceStat(t1, t2)
           case None =>
             List.empty
         }
@@ -328,7 +334,7 @@ class SourceMerger(
         overwritingGivensMap.get(key) match {
           case Some(g2) =>
             usedOverwritingStats += g2
-            Option.when(g1.structure != g2.structure)(Patch.replaceTree(g1, g2.syntax)).toList
+            replaceStat(g1, g2)
           case None =>
             List.empty
         }
@@ -336,9 +342,26 @@ class SourceMerger(
         overwritingGivenAliasesMap.get(g1.decltpe.structure) match {
           case Some(g2) =>
             usedOverwritingStats += g2
-            Option.when(g1.structure != g2.structure)(Patch.replaceTree(g1, g2.syntax)).toList
+            replaceStat(g1, g2)
           case None =>
             List.empty
+        }
+      case d1 if isDecl(d1) =>
+        def abstractDefName(stat: Stat): Option[String] = Some(stat).collect { case d: Decl.Def => d.name.value }
+        def withSameName(stats: List[Stat]): List[Stat] =
+          stats.filter(d => abstractDefName(d).isDefined && abstractDefName(d) == abstractDefName(d1))
+        val matchingDecl = overwritingDecls.find(d2 => statKey(d2).isDefined && statKey(d2) == statKey(d1)).orElse {
+          withSameName(overwritingDecls) match {
+            case List(d2)
+                if defMatchStrategy == DefMatchStrategy.BySignatureOrName &&
+                  withSameName(originalStats).size == 1 && !usedOverwritingStats.contains(d2) =>
+              Some(d2)
+            case _ => None
+          }
+        }
+        matchingDecl.toList.flatMap { d2 =>
+          usedOverwritingStats += d2
+          replaceStat(d1, d2)
         }
       // leave other statements intact
       case _ =>
@@ -461,7 +484,7 @@ class SourceMerger(
   }
 
   /** Adds the missing modifiers. A different access modifier is replaced. A user's modifier that excludes the generated
-    * one is kept (e.g. `sealed` and `final`). Arguments of matching annotations are merged, see [[patchAnnotArgs]].
+    * one is kept (e.g. `sealed` and `final`). Annotations are merged, see [[mergeAnnots]].
     *
     * @param before
     *   the token right after the modifiers
@@ -476,87 +499,293 @@ class SourceMerger(
       case (_: Mod.Sealed, _: Mod.Open) | (_: Mod.Open, _: Mod.Sealed)   => true
       case _                                                             => false
     }
-    def annotKey(annot: Mod.Annot): String = normalizedSyntax(annot.init.tpe)
-    def annotsByKey(mods: List[Mod]): Map[String, List[Mod.Annot]] =
-      mods.collect { case annot: Mod.Annot => annot }.groupBy(annotKey)
-    val originalAnnots = annotsByKey(original)
-    val generatedAnnots = annotsByKey(generated)
-    // repeated annotations can't be paired up by type, so they are the same only if their arguments are too
-    def isRepeated(annot: Mod.Annot): Boolean =
-      Seq(originalAnnots, generatedAnnots).exists(_.getOrElse(annotKey(annot), Nil).size > 1)
     // trees have reference equality
-    def isSame(mod: Mod, other: Mod): Boolean = (mod, other) match {
-      case (a: Mod.Annot, b: Mod.Annot) if isRepeated(a) => a.structure == b.structure
-      case (a: Mod.Annot, b: Mod.Annot)                  => annotKey(a) == annotKey(b)
-      case _                                             => normalizedSyntax(mod) == normalizedSyntax(other)
-    }
-    val annotArgsPatches = originalAnnots.values.flatten.toList.filterNot(isRepeated).flatMap { annot =>
-      generatedAnnots.getOrElse(annotKey(annot), Nil).flatMap(patchAnnotArgs(annot, _))
+    def isSame(mod: Mod, other: Mod): Boolean = normalizedSyntax(mod) == normalizedSyntax(other)
+    val (originalAnnots, originalKeywords) = original.partition(_.is[Mod.Annot])
+    val firstKeyword = originalKeywords.headOption.map(_.tokens.head).getOrElse(before)
+    val keywordPatches = generated
+      .filterNot(mod => mod.is[Mod.Annot] || originalKeywords.exists(isSame(mod, _)))
+      .flatMap { mod =>
+        originalKeywords.find(isAccess).filter(_ => isAccess(mod)) match {
+          case Some(originalAccess) =>
+            List(Patch.replaceTree(originalAccess, mod.syntax))
+          case None if originalKeywords.exists(isExcludedBy(mod, _)) =>
+            List.empty
+          case None =>
+            // `case` is right before `class`/`object`
+            val position = if (mod.is[Mod.Case]) before else firstKeyword
+            List(Patch.addLeft(position, s"$prefix${mod.syntax} "))
+        }
+      }
+    // annotations go first
+    patchAnnots(originalAnnots ++ originalKeywords, generated, before, prefix) ++ keywordPatches
+  }
+
+  /** Same as [[patchMods]], but only for annotations. */
+  private def patchAnnots(
+      original: List[Mod],
+      generated: List[Mod],
+      before: Token,
+      prefix: String = ""
+  ): List[Patch] = {
+    val (updated, added) = mergeAnnots(original, generated)
+    val updatePatches = updated.collect {
+      case (annot, merged) if annot.structure != merged.structure => Patch.replaceTree(annot, merged.syntax)
     }
     val firstToken = original.headOption.map(_.tokens.head).getOrElse(before)
-    val firstKeyword = original.find(!_.is[Mod.Annot]).map(_.tokens.head).getOrElse(before)
-    annotArgsPatches ++ generated.filterNot(mod => original.exists(isSame(mod, _))).flatMap { mod =>
-      original.find(isAccess).filter(_ => isAccess(mod)) match {
-        case Some(originalAccess) =>
-          List(Patch.replaceTree(originalAccess, mod.syntax))
-        case None if original.exists(isExcludedBy(mod, _)) =>
-          List.empty
-        case None =>
-          // annotations go first, and `case` is right before `class`/`object`
-          val position =
-            if (mod.is[Mod.Annot]) firstToken
-            else if (mod.is[Mod.Case]) before
-            else firstKeyword
-          List(Patch.addLeft(position, s"$prefix${mod.syntax} "))
+    updatePatches ++ added.map(annot => Patch.addLeft(firstToken, s"$prefix${annot.syntax} "))
+  }
+
+  private def patchParamAnnots(original: List[Term.ParamClause], generated: List[Term.ParamClause]): List[Patch] = {
+    val generatedParams = generated.flatMap(_.values).map(p => p.name.value -> p).toMap
+    original.flatMap(_.values).flatMap { p1 =>
+      generatedParams.get(p1.name.value).toList.flatMap { p2 =>
+        // these belong to the whole param clause
+        val mods = p1.mods.filterNot(m => m.is[Mod.Implicit] || m.is[Mod.Using])
+        patchAnnots(mods, p2.mods, p1.name.tokens.head)
       }
     }
+  }
+
+  private def patchTypeParamAnnots(original: Type.ParamClause, generated: Type.ParamClause): List[Patch] = {
+    val generatedParams = generated.values.map(p => p.name.value -> p).toMap
+    original.values.flatMap { p1 =>
+      generatedParams.get(p1.name.value).toList.flatMap(p2 => patchAnnots(p1.mods, p2.mods, p1.name.tokens.head))
+    }
+  }
+
+  /** Annotations are matched by type and their arguments are merged, see [[mergeAnnotArgs]]. Repeated annotations can't
+    * be paired up by type, so they are the same only if their arguments are too.
+    *
+    * @return
+    *   all the original annotations with their merged version, and the generated ones that are missing
+    */
+  private def mergeAnnots(
+      original: List[Mod],
+      generated: List[Mod]
+  ): (List[(Mod.Annot, Mod.Annot)], List[Mod.Annot]) = {
+    def annotKey(annot: Mod.Annot): String = normalizedSyntax(annot.init.tpe)
+    val originalAnnots = original.collect { case annot: Mod.Annot => annot }
+    val generatedAnnots = generated.collect { case annot: Mod.Annot => annot }
+    def isRepeated(annot: Mod.Annot): Boolean =
+      Seq(originalAnnots, generatedAnnots).exists(_.count(annotKey(_) == annotKey(annot)) > 1)
+    def isSame(annot: Mod.Annot, other: Mod.Annot): Boolean =
+      if (isRepeated(annot)) annot.structure == other.structure
+      else annotKey(annot) == annotKey(other)
+    val updated = originalAnnots.map { annot =>
+      annot -> generatedAnnots.find(isSame(annot, _)).fold(annot)(mergeAnnotArgs(annot, _))
+    }
+    val added = generatedAnnots.filterNot(annot => originalAnnots.exists(isSame(annot, _)))
+    (updated, added)
   }
 
   /** Overwrites the arguments set by the generated annotation, adds the missing ones, and keeps all the others. Named
     * arguments are matched by name and positional ones by position. The annotation's definition is not known here, so a
     * positional argument never matches a named one.
     */
-  private def patchAnnotArgs(original: Mod.Annot, generated: Mod.Annot): List[Patch] = {
-    def argKey(arg: Term, index: Int): String = arg match {
-      case Term.Assign(name: Term.Name, _) => name.value
-      case _                               => index.toString
-    }
+  private def mergeAnnotArgs(original: Mod.Annot, generated: Mod.Annot): Mod.Annot = {
     def isNamed(arg: Term): Boolean = arg.is[Term.Assign]
-    val originalClauses = original.init.argClauses
-    val generatedClauses = generated.init.argClauses
-    val clausePatches = originalClauses.zip(generatedClauses).toList.flatMap { case (clause1, clause2) =>
-      val args1 = clause1.values
-      val args2 = clause2.values
-      val generatedArgs = args2.zipWithIndex.map { case (arg, i) => argKey(arg, i) -> arg }.toMap
-      val originalKeys = args1.zipWithIndex.map { case (arg, i) => argKey(arg, i) }.toSet
-      val updatedArgs = args1.zipWithIndex.flatMap { case (arg1, i) =>
-        generatedArgs
-          .get(argKey(arg1, i))
-          .filter(_.structure != arg1.structure)
-          .map(arg2 => Patch.replaceTree(arg1, arg2.syntax))
-      }
-      val (newNamed, newPositional) = args2.zipWithIndex
-        .collect { case (arg, i) if !originalKeys(argKey(arg, i)) => arg }
-        .partition(isNamed)
+    def withKeys(args: List[Term]): List[(String, Term)] = args.zipWithIndex.map {
+      case (arg @ Term.Assign(name: Term.Name, _), _) => name.value -> arg
+      case (arg, i)                                   => i.toString -> arg
+    }
+    def mergeArgs(args1: List[Term], args2: List[Term]): List[Term] = {
+      val originalArgs = withKeys(args1)
+      val generatedArgs = withKeys(args2)
+      val updated = originalArgs.map { case (key, arg) => generatedArgs.toMap.getOrElse(key, arg) }
+      val added = generatedArgs.collect { case (key, arg) if !originalArgs.toMap.contains(key) => arg }
       // positional arguments go before the named ones
-      val positionalPatches = newPositional.map { arg =>
-        (args1.takeWhile(!isNamed(_)).lastOption, args1.headOption) match {
-          case (Some(lastPositional), _) => Patch.addRight(lastPositional.tokens.last, s", ${arg.syntax}")
-          case (None, Some(firstNamed))  => Patch.addLeft(firstNamed.tokens.head, s"${arg.syntax}, ")
-          case (None, None)              => Patch.empty
-        }
-      }
-      val namedPatches = newNamed.map { arg =>
-        args1.lastOption.fold(Patch.empty)(last => Patch.addRight(last.tokens.last, s", ${arg.syntax}"))
-      }
-      if (args1.isEmpty && args2.nonEmpty)
-        List(Patch.replaceTree(clause1, args2.map(_.syntax).mkString("(", ", ", ")")))
-      else updatedArgs ++ positionalPatches ++ namedPatches
+      val (positional, rest) = updated.span(!isNamed(_))
+      val (addedNamed, addedPositional) = added.partition(isNamed)
+      positional ++ addedPositional ++ rest ++ addedNamed
     }
-    val newClauses = generatedClauses.drop(originalClauses.size).filter(_.values.nonEmpty).map { clause =>
-      Patch.addRight(original.tokens.last, clause.values.map(_.syntax).mkString("(", ", ", ")"))
+    val clauses1 = original.init.argClauses.toList.map(_.values)
+    val clauses2 = generated.init.argClauses.toList.map(_.values)
+    val merged = clauses1.zipAll(clauses2, Nil, Nil).map { case (args1, args2) => mergeArgs(args1, args2) }
+    if (merged.map(_.map(_.structure)) == clauses1.map(_.map(_.structure)) || merged.forall(_.isEmpty)) original
+    else {
+      val argClauses = merged.map(args => Term.ArgClause(args))
+      original.copy(init =
+        original.init.copy(tpe = original.init.tpe, name = original.init.name, argClauses = argClauses)
+      )
     }
-    clausePatches ++ newClauses
+  }
+
+  /** The generated modifiers, with annotations merged with the original ones. */
+  private def mergeModAnnots(original: List[Mod], generated: List[Mod]): List[Mod] = {
+    val (updated, added) = mergeAnnots(original, generated)
+    added ++ updated.map(_._2) ++ generated.filterNot(_.is[Mod.Annot])
+  }
+
+  /** The generated param clause, with annotations merged with those of the same-named original params. */
+  private def mergeParamAnnots(originalParams: List[Term.Param], generated: Term.ParamClause): Term.ParamClause = {
+    val params = generated.values.map { p2 =>
+      originalParams
+        .find(_.name.value == p2.name.value)
+        .fold(p2)(p1 => keepIfSame(p2, p2.copy(mods = mergeModAnnots(p1.mods, p2.mods))))
+    }
+    keepIfSame(generated, generated.copy(values = params))
+  }
+
+  private def mergeTypeParamAnnots(original: Type.ParamClause, generated: Type.ParamClause): Type.ParamClause =
+    generated.copy(values = generated.values.map { p2 =>
+      original.values
+        .find(_.name.value == p2.name.value)
+        .fold(p2)(p1 => p2.copy(mods = mergeModAnnots(p1.mods, p2.mods)))
+    })
+
+  private def mergeGroupAnnots(
+      original: List[Member.ParamClauseGroup],
+      generated: List[Member.ParamClauseGroup]
+  ): List[Member.ParamClauseGroup] = {
+    val originalParams = original.flatMap(_.paramClauses).flatMap(_.values)
+    val originalTypeParams = Type.ParamClause(original.flatMap(_.tparamClause.values))
+    generated.map { group =>
+      group.copy(
+        tparamClause = mergeTypeParamAnnots(originalTypeParams, group.tparamClause),
+        paramClauses = group.paramClauses.map(mergeParamAnnots(originalParams, _))
+      )
+    }
+  }
+
+  private def mergeCtorAnnots(original: Ctor.Primary, generated: Ctor.Primary): Ctor.Primary = {
+    val originalParams = original.paramClauses.toList.flatMap(_.values)
+    generated.copy(
+      mods = mergeModAnnots(original.mods, generated.mods),
+      name = generated.name,
+      paramClauses = generated.paramClauses.map(mergeParamAnnots(originalParams, _))
+    )
+  }
+
+  private def mergeTemplateAnnots(original: Template, generated: Template): Template = {
+    val stats = generated.body.stats.map { s2 =>
+      original.body.stats
+        .find(s1 => statKey(s1).isDefined && statKey(s1) == statKey(s2))
+        .fold(s2)(mergeStatAnnots(_, s2))
+    }
+    generated.copy(
+      earlyClause = generated.earlyClause,
+      inits = generated.inits,
+      body = generated.body.copy(stats = stats),
+      derives = generated.derives
+    )
+  }
+
+  /** The generated definition, with annotations (also those of its params and members) merged with the original ones.
+    */
+  private def mergeStatAnnots(original: Stat, generated: Stat): Stat = {
+    val merged = (original, generated) match {
+      case (s1: Defn.Val, s2: Defn.Val) => s2.copy(mods = mergeModAnnots(s1.mods, s2.mods))
+      case (s1: Defn.Var, s2: Defn.Var) => s2.copy(mods = mergeModAnnots(s1.mods, s2.mods))
+      case (s1: Decl.Val, s2: Decl.Val) => s2.copy(mods = mergeModAnnots(s1.mods, s2.mods))
+      case (s1: Decl.Var, s2: Decl.Var) => s2.copy(mods = mergeModAnnots(s1.mods, s2.mods))
+      case (s1: Defn.Def, s2: Defn.Def) =>
+        s2.copy(
+          mods = mergeModAnnots(s1.mods, s2.mods),
+          name = s2.name,
+          paramClauseGroups = mergeGroupAnnots(s1.paramClauseGroups, s2.paramClauseGroups),
+          decltpe = s2.decltpe,
+          body = s2.body
+        )
+      case (s1: Decl.Def, s2: Decl.Def) =>
+        s2.copy(
+          mods = mergeModAnnots(s1.mods, s2.mods),
+          name = s2.name,
+          paramClauseGroups = mergeGroupAnnots(s1.paramClauseGroups, s2.paramClauseGroups),
+          decltpe = s2.decltpe
+        )
+      case (s1: Ctor.Secondary, s2: Ctor.Secondary) =>
+        val originalParams = s1.paramClauses.toList.flatMap(_.values)
+        s2.copy(
+          mods = mergeModAnnots(s1.mods, s2.mods),
+          name = s2.name,
+          paramClauses = s2.paramClauses.map(mergeParamAnnots(originalParams, _)),
+          body = s2.body
+        )
+      case (s1: Defn.Type, s2: Defn.Type) =>
+        s2.copy(
+          mods = mergeModAnnots(s1.mods, s2.mods),
+          name = s2.name,
+          tparamClause = mergeTypeParamAnnots(s1.tparamClause, s2.tparamClause),
+          body = s2.body,
+          bounds = s2.bounds
+        )
+      case (s1: Decl.Type, s2: Decl.Type) =>
+        s2.copy(
+          mods = mergeModAnnots(s1.mods, s2.mods),
+          name = s2.name,
+          tparamClause = mergeTypeParamAnnots(s1.tparamClause, s2.tparamClause),
+          bounds = s2.bounds
+        )
+      case (s1: Defn.Given, s2: Defn.Given) =>
+        s2.copy(
+          mods = mergeModAnnots(s1.mods, s2.mods),
+          name = s2.name,
+          paramClauseGroups = mergeGroupAnnots(s1.paramClauseGroups, s2.paramClauseGroups),
+          templ = mergeTemplateAnnots(s1.templ, s2.templ)
+        )
+      case (s1: Defn.GivenAlias, s2: Defn.GivenAlias) =>
+        s2.copy(
+          mods = mergeModAnnots(s1.mods, s2.mods),
+          name = s2.name,
+          paramClauseGroups = mergeGroupAnnots(s1.paramClauseGroups, s2.paramClauseGroups),
+          decltpe = s2.decltpe,
+          body = s2.body
+        )
+      case (s1: Defn.Enum, s2: Defn.Enum) =>
+        s2.copy(
+          mods = mergeModAnnots(s1.mods, s2.mods),
+          name = s2.name,
+          tparamClause = mergeTypeParamAnnots(s1.tparamClause, s2.tparamClause),
+          ctor = mergeCtorAnnots(s1.ctor, s2.ctor),
+          templ = mergeTemplateAnnots(s1.templ, s2.templ)
+        )
+      case (s1: Defn.EnumCase, s2: Defn.EnumCase) =>
+        s2.copy(
+          mods = mergeModAnnots(s1.mods, s2.mods),
+          name = s2.name,
+          tparamClause = mergeTypeParamAnnots(s1.tparamClause, s2.tparamClause),
+          ctor = mergeCtorAnnots(s1.ctor, s2.ctor),
+          inits = s2.inits
+        )
+      case (s1: Defn.RepeatedEnumCase, s2: Defn.RepeatedEnumCase) =>
+        s2.copy(mods = mergeModAnnots(s1.mods, s2.mods))
+      case _ => generated
+    }
+    keepIfSame(generated, merged)
+  }
+
+  /** Overwrites the original definition, except for the annotations added by the user. */
+  private def replaceStat(original: Stat, generated: Stat): List[Patch] = {
+    val merged = mergeStatAnnots(original, generated)
+    Option.when(original.structure != merged.structure)(Patch.replaceTree(original, merged.syntax)).toList
+  }
+
+  /** A copied tree loses its formatting and comments, so use the original one when nothing has changed. */
+  private def keepIfSame[T <: Tree](tree: T, copy: T): T =
+    if (tree.structure == copy.structure) tree else copy
+
+  private def isDecl(stat: Stat): Boolean = stat match {
+    case _: Decl.Val | _: Decl.Var | _: Decl.Def | _: Decl.Type => true
+    case _                                                      => false
+  }
+
+  /** Tells which definitions of the same scope are the same one. */
+  private def statKey(stat: Stat): Option[String] = {
+    def patKey(pats: List[Pat]): String = pats.map(_.syntax).mkString(",")
+    Some(stat).collect {
+      case s: Defn.Val              => s"val:${patKey(s.pats)}"
+      case s: Defn.Var              => s"var:${patKey(s.pats)}"
+      case s: Defn.Def              => s"def:${defSignatureKey(s)}"
+      case s: Defn.Type             => s"type:${s.name.value}"
+      case s: Defn.EnumCase         => s"case:${s.name.value}"
+      case s: Defn.RepeatedEnumCase => s"cases:${s.cases.map(_.value).mkString(",")}"
+      case s: Decl.Val              => s"abstract val:${patKey(s.pats)}"
+      case s: Decl.Var              => s"abstract var:${patKey(s.pats)}"
+      case s: Decl.Type             => s"abstract type:${s.name.value}"
+      case s: Decl.Def =>
+        s"abstract def:${s.name.value}${paramTypesKey(s.paramClauseGroups.flatMap(_.paramClauses))}"
+    }
   }
 
   /** Last token of the last non-empty tree */
@@ -783,15 +1012,24 @@ class SourceMerger(
     val clauses1 = defParamClauses(d1)
     val clauses2 = defParamClauses(d2)
     Option.when(clauses1.size == clauses2.size) {
-      val clausePatches = clauses1.zip(clauses2).flatMap { case (clause1, clause2) =>
-        Option.when(normalizedSyntax(clause1) != normalizedSyntax(clause2))(Patch.replaceTree(clause1, clause2.syntax))
+      val originalParams = clauses1.flatMap(_.values)
+      def annots(clause: Term.ParamClause): List[List[String]] =
+        clause.values.map(_.mods.filter(_.is[Mod.Annot]).map(_.structure))
+      val clausePatches = clauses1.zip(clauses2).flatMap { case (clause1, generatedClause) =>
+        val clause2 = mergeParamAnnots(originalParams, generatedClause)
+        // whitespace in annotation arguments is significant
+        val isChanged = normalizedSyntax(clause1) != normalizedSyntax(clause2) || annots(clause1) != annots(clause2)
+        Option.when(isChanged)(Patch.replaceTree(clause1, clause2.syntax))
+      }
+      val typeParamPatches = d1.paramClauseGroups.zip(d2.paramClauseGroups).flatMap { case (group1, group2) =>
+        patchTypeParamAnnots(group1.tparamClause, group2.tparamClause)
       }
       val returnTypePatches = (d1.decltpe, d2.decltpe) match {
         case (Some(tpe1), Some(tpe2)) if normalizedSyntax(tpe1) != normalizedSyntax(tpe2) =>
           List(Patch.replaceTree(tpe1, tpe2.syntax))
         case _ => List.empty
       }
-      clausePatches ++ returnTypePatches
+      typeParamPatches ++ clausePatches ++ returnTypePatches
     }
   }
 

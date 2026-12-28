@@ -8,16 +8,6 @@ class SourceMergerHeadersSuite extends BaseSuite {
 
   private val merger = SourceMerger()
 
-  private def checkMerge(original: String, generated: String, expected: String, merger: SourceMerger = merger)(implicit
-      loc: munit.Location
-  ): Unit = {
-    val generatedSource = generated.parse[Source].get
-    val expectedSource = expected.parse[Source].get
-    val merged = merger.merge(original.parse[Source].get, generatedSource)
-    assertEqStructure(merged, expectedSource)
-    assertEqStructure(merger.merge(merged.parse[Source].get, generatedSource), expectedSource)
-  }
-
   test("should not duplicate a constructor modifier") {
     checkMerge(
       "case class P private (a: Int)",
