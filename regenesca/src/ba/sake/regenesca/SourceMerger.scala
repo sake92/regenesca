@@ -374,6 +374,9 @@ class SourceMerger(
         List.empty
     }
 
+    // in a block without vals the new ones go before its first statement, together with the other definitions
+    val addValsAfterExisting = originalStats.nonEmpty &&
+      (insertNewDefinitionsBefore.isEmpty || originalStats.exists(s => s.is[Defn.Val] || s.is[Defn.Var]))
     val patches = originalStats.flatMap { stat =>
       val statPatches = patchExisting(stat)
       // still marks the generated stat as used, so that it is not added
@@ -389,8 +392,7 @@ class SourceMerger(
     }
     locally {
       val newVals = newStats.collect { case v2: Defn.Val => v2 }
-      // without existing stats they are added below, together with the other ones
-      if (newVals.nonEmpty && originalStats.nonEmpty) {
+      if (newVals.nonEmpty && addValsAfterExisting) {
         usedOverwritingStats ++= newVals
         val lastValVar =
           originalStats
@@ -405,7 +407,7 @@ class SourceMerger(
     }
     locally {
       val newVars = newStats.collect { case v2: Defn.Var => v2 }
-      if (newVars.nonEmpty && originalStats.nonEmpty) {
+      if (newVars.nonEmpty && addValsAfterExisting) {
         usedOverwritingStats ++= newVars
         val lastValVar =
           originalStats
@@ -927,10 +929,7 @@ class SourceMerger(
           List.empty
         }
       case (t1: Term.Apply, t2: Term.Block) =>
-        // if it's just an expression like Response.withBody("")
-        // and we add a block
-        // just treat that expr as a block and merge them
-        patchTerms(origSourceLastToken, hasBody, Term.Block(List(t1)), t2)
+        wrapInBlock(t1, t2.stats.filter(s => isStructuralTerm(s) || !s.is[Term]))
       case (t1: Term.PartialFunction, t2: Term.PartialFunction) =>
         patchCases(origSourceLastToken, hasBody, t1.cases, t2.cases)
       case (t1: Term.For, t2: Term.For) =>
@@ -962,11 +961,6 @@ class SourceMerger(
       originalBlock: Term.Block,
       generatedBlock: Term.Block
   )(implicit keepMarkers: KeepMarkers): List[Patch] = {
-    // Terms that have meaningful merge semantics (vs. leaf expressions like Term.Apply)
-    def isStructuralTerm(s: Stat): Boolean = s match {
-      case _: Term.For | _: Term.ForYield | _: Term.PartialFunction | _: Term.Block => true
-      case _                                                                        => false
-    }
     val (origTerms, origDefs) = originalBlock.stats.partition(isStructuralTerm)
     val (genTerms, genDefs) = generatedBlock.stats.partition(isStructuralTerm)
 
@@ -1002,8 +996,9 @@ class SourceMerger(
     }
 
     // Def-level stats (Val, Def, Import, Class, etc.) handled via patchStats
-    // new ones go before the first stat, but not between it and its marker comment
-    val insertBefore = origDefs.headOption
+    // new ones go before the first stat (they can use the local imports), but not between it and its marker comment
+    val insertBefore = originalBlock.stats
+      .find(!_.is[Import])
       .orElse(originalBlock.stats.headOption)
       .map(stat => keepMarkers.commentOf(stat).getOrElse(stat.tokens.head))
     insertBefore match {
@@ -1015,10 +1010,36 @@ class SourceMerger(
     }
   }
 
+  /** Terms that have meaningful merge semantics (vs. leaf expressions like Term.Apply) */
+  private def isStructuralTerm(stat: Stat): Boolean = stat match {
+    case _: Term.For | _: Term.ForYield | _: Term.PartialFunction | _: Term.Block => true
+    case _                                                                        => false
+  }
+
+  /** Turns an expression like `foo()` into a block, with new definitions before it. */
+  private def wrapInBlock(expression: Term, newStats: List[Stat]): List[Patch] =
+    if (newStats.isEmpty) List.empty
+    else {
+      val first = expression.tokens.head
+      val indentation = lineBefore(first).takeWhile(_ == ' ').length
+      def indented(stats: List[Stat]): String =
+        stats.map(s => "\n" + StringUtils.indent(s.syntax, indentation + 2)).mkString
+      // same as when merging blocks, new structural terms go last
+      val (newTerms, newDefs) = newStats.partition(isStructuralTerm)
+      List(
+        Patch.addLeft(first, "{" + indented(newDefs) + "\n" + " " * (indentation + 2)),
+        Patch.addRight(expression.tokens.last, indented(newTerms) + "\n" + " " * indentation + "}")
+      )
+    }
+
+  /** Text between the start of the line and the token */
+  private def lineBefore(token: Token): String =
+    token.input.text.take(token.start).reverse.takeWhile(_ != '\n').reverse
+
   /** Adds the stats before the closing brace. A block without braces is an empty `case` body, see [[patchCases]]. */
   private def fillEmptyBlock(block: Term.Block, stats: List[Stat]): List[Patch] =
     block.tokens.lastOption.filter(t => stats.nonEmpty && t.is[Token.RightBrace]).toList.map { brace =>
-      val beforeBrace = brace.input.text.take(brace.start).reverse.takeWhile(_ != '\n').reverse
+      val beforeBrace = lineBefore(brace)
       val indentation = beforeBrace.takeWhile(_ == ' ').length
       val newStats = stats.map(s => StringUtils.indent(s.syntax, indentation + 2)).mkString("\n")
       // the brace can already be on its own line
@@ -1220,7 +1241,14 @@ class SourceMerger(
           usedOverwritingCases += c2
           if (keepMarkers.isKept(c1)) List.empty
           else if (c1.body.tokens.isEmpty) fillEmptyCase(c1, c2)
-          else patchTerms(origSourceLastToken, hasBody, c1.body, c2.body)
+          else
+            (c1.body, c2.body) match {
+              // a case doesn't need braces
+              case (body1: Term.Apply, body2: Term.Block) =>
+                mergeBlockTerms(origSourceLastToken, hasBody, Term.Block(List(body1)), body2)
+              case (body1, body2) =>
+                patchTerms(origSourceLastToken, hasBody, body1, body2)
+            }
         case None =>
           List.empty
       }
