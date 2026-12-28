@@ -124,14 +124,7 @@ class SourceMerger(
     val overwritingTypesMap = overwritingStats.collect { case t2: Defn.Type =>
       t2.name.value -> t2
     }.toMap
-    val overwritingGivensMap = overwritingStats.collect { case g2: Defn.Given =>
-      // try to encode a "name" for anonymous givens...
-      val key = g2.name + g2.templ.inits.map(_.structure).mkString("-")
-      key -> g2
-    }.toMap
-    val overwritingGivenAliasesMap = overwritingStats.collect { case g2: Defn.GivenAlias =>
-      g2.decltpe.structure -> g2
-    }.toMap
+    val givenPairs = pairGivens(originalStats, overwritingStats)
 
     /* do the merging */
     val patchExisting: Stat => List[Patch] = {
@@ -346,23 +339,10 @@ class SourceMerger(
           case None =>
             List.empty
         }
-      case g1: Defn.Given =>
-        // try to encode a "name" for anonymous givens...
-        val key = g1.name + g1.templ.inits.map(_.structure).mkString("-")
-        overwritingGivensMap.get(key) match {
-          case Some(g2) =>
-            usedOverwritingStats += g2
-            replaceStat(g1, g2)
-          case None =>
-            List.empty
-        }
-      case g1: Defn.GivenAlias =>
-        overwritingGivenAliasesMap.get(g1.decltpe.structure) match {
-          case Some(g2) =>
-            usedOverwritingStats += g2
-            replaceStat(g1, g2)
-          case None =>
-            List.empty
+      case g1 @ (_: Defn.Given | _: Defn.GivenAlias) =>
+        givenPairs.get(g1).toList.flatMap { g2 =>
+          usedOverwritingStats += g2
+          replaceStat(g1, g2)
         }
       case d1 if isDecl(d1) =>
         def abstractDefName(stat: Stat): Option[String] = Some(stat).collect { case d: Decl.Def => d.name.value }
@@ -520,6 +500,41 @@ class SourceMerger(
         ExtensionPair(e1, e2, statsWithTarget.collect { case (target, stat) if target eq e1 => stat })
       )
     }
+  }
+
+  /** Name, type, and if it has type or using params */
+  private case class GivenInfo(name: String, tpe: String, hasParams: Boolean)
+
+  private def givenInfo(stat: Stat): Option[GivenInfo] = Some(stat).collect {
+    case g: Defn.Given =>
+      GivenInfo(g.name.value, g.templ.inits.map(i => normalizedSyntax(i.tpe)).mkString("&"), g.paramClauseGroups.nonEmpty)
+    case g: Defn.GivenAlias =>
+      GivenInfo(g.name.value, normalizedSyntax(g.decltpe), g.paramClauseGroups.nonEmpty)
+  }
+
+  /** Original givens with the generated ones that overwrite them. Like in Scala, a given is identified by its name, or
+    * by its type if it doesn't have a name. The remaining ones with the same type are also the same given (one of them
+    * was renamed), but not if they have params: `given a[T <: X]: F[T]` and `given b[T: Y]: F[T]` can live together.
+    */
+  private def pairGivens(original: List[Stat], generated: List[Stat]): Map[Stat, Stat] = {
+    type WithInfo = (Stat, GivenInfo)
+    def withInfo(stats: List[Stat]): List[WithInfo] = stats.flatMap(s => givenInfo(s).map(s -> _))
+    def pairBy(originals: List[WithInfo], generateds: List[WithInfo])(key: GivenInfo => Any): Map[Stat, Stat] = {
+      val generatedByKey = generateds.map { case (stat, info) => key(info) -> stat }.toMap
+      originals
+        .distinctBy { case (_, info) => key(info) }
+        .flatMap { case (stat, info) => generatedByKey.get(key(info)).map(stat -> _) }
+        .toMap
+    }
+    val originals = withInfo(original)
+    val generateds = withInfo(generated)
+    val same = pairBy(originals, generateds)(info => if (info.name.isEmpty) "" -> info.tpe else info.name -> "")
+    val used = same.values.toSet
+    val renamed = pairBy(
+      originals.filterNot(o => same.contains(o._1) || o._2.hasParams),
+      generateds.filterNot(g => used(g._1) || g._2.hasParams)
+    )(_.tpe)
+    same ++ renamed
   }
 
   private def extensionStats(ext: Defn.ExtensionGroup): List[Stat] = ext.body match {

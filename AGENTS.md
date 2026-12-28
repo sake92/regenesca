@@ -45,7 +45,7 @@ Merge rules:
 - class params — match by name; overwrite; a new one goes in its generated position
 - code that is not patched keeps its formatting; only new or changed for-comprehensions are laid out
 - `enum`/`type` — overwrite entirely
-- `given` — match by composite key; overwrite
+- `given` — match by name, or by type if anonymous; one without params also by type when it was renamed; overwrite
 - `import`/`export` — add if not already present (imports: only the missing names, after the last import in the same scope)
 - `case` branches — merge by pattern
 - Expressions inside method bodies are preserved (not managed)

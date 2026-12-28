@@ -25,6 +25,8 @@ class SourceMergerProps extends munit.ScalaCheckSuite {
     "type T[A] = List[A]",
     "given Ord[Int] = intOrd",
     "given [T: Ord]: Ord[List[T]] = listOrd",
+    "given auto[T <: Singleton]: Ord[List[T]] = autoOrd",
+    "given named: Show[Int] with { def show = 1 }",
     "extension (s: String) def shout = s.toUpperCase",
     "enum Color { case Red, Green }",
     "@ann(name = \"x\") case class P(a: Int, b: Int = 1) derives J { def m = a }",
