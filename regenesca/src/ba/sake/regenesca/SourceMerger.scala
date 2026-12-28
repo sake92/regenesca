@@ -100,6 +100,13 @@ class SourceMerger(
     val originalDefNameCounts = originalStats.collect { case d1: Defn.Def => d1.name.value }.groupBy(identity).map {
       case (name, names) => name -> names.size
     }
+    val overwritingPkgObjectsMap = overwritingStats.collect { case o2: Pkg.Object =>
+      o2.name.value -> o2
+    }.toMap
+    val extensionPairs = pairExtensions(
+      originalStats.collect { case e1: Defn.ExtensionGroup => e1 },
+      overwritingStats.collect { case e2: Defn.ExtensionGroup => e2 }
+    )
     val overwritingDecls = overwritingStats.filter(isDecl)
     val overwritingSecondaryCtorsMap = toUniqueMap(
       overwritingStats.collect { case c2: Ctor.Secondary => c2 },
@@ -320,6 +327,22 @@ class SourceMerger(
           case None =>
             List.empty
         }
+      case o1: Pkg.Object =>
+        overwritingPkgObjectsMap.get(o1.name.value) match {
+          case Some(o2) =>
+            usedOverwritingStats += o2
+            patchMods(o1.mods, o2.mods, o1.tokens.find(_.is[Token.KwPackage]).get) ++
+              patchParentTypes(lastToken(o1.name), o1.templ, o2.templ) ++
+              patchStats(o1.tokens.last, o1.templ.body.tokens.nonEmpty, o1.templ.stats, o2.templ.stats)
+          case None =>
+            List.empty
+        }
+      case e1: Defn.ExtensionGroup =>
+        val pairs = extensionPairs.filter(_.original eq e1)
+        usedOverwritingStats ++= pairs.map(_.generated)
+        pairs.headOption.toList.flatMap { pair =>
+          patchExtension(e1, pair.generated, pairs.flatMap(_.generatedStats))
+        }
       case t1: Defn.Type =>
         overwritingTypesMap.get(t1.name.value) match {
           case Some(t2) =>
@@ -441,6 +464,72 @@ class SourceMerger(
       }
     }
     patches.toList
+  }
+
+  /** @param generatedStats
+    *   members of the generated extension that belong to the original one
+    */
+  private case class ExtensionPair(
+      original: Defn.ExtensionGroup,
+      generated: Defn.ExtensionGroup,
+      generatedStats: List[Stat]
+  )
+
+  /** Extensions are the same if they have the same param types and at least one common method name. The types are not
+    * enough, because the user can have their own extension of the same type. The user can also split a generated
+    * extension, so its members can end up in more than one original extension.
+    */
+  private def pairExtensions(
+      original: List[Defn.ExtensionGroup],
+      generated: List[Defn.ExtensionGroup]
+  ): List[ExtensionPair] = {
+    def key(ext: Defn.ExtensionGroup): String =
+      ext.paramClauseGroup.toList
+        .map(g => g.tparamClause.values.map(_.name.value).mkString("[", ",", "]") + paramTypesKey(g.paramClauses))
+        .mkString
+    def defNames(ext: Defn.ExtensionGroup): Set[String] =
+      extensionStats(ext).collect { case d: Defn.Def => d.name.value }.toSet
+    generated.flatMap { e2 =>
+      val candidates = original.filter(e1 => key(e1) == key(e2) && defNames(e1).intersect(defNames(e2)).nonEmpty)
+      val statsWithTarget = extensionStats(e2).flatMap { stat =>
+        val sameSignature = candidates.find(extensionStats(_).exists(s => statKey(s) == statKey(stat)))
+        val sameName = Some(stat).collect { case d: Defn.Def => d.name.value }.flatMap { name =>
+          candidates.find(defNames(_).contains(name))
+        }
+        sameSignature.orElse(sameName).orElse(candidates.headOption).map(_ -> stat)
+      }
+      candidates.map(e1 =>
+        ExtensionPair(e1, e2, statsWithTarget.collect { case (target, stat) if target eq e1 => stat })
+      )
+    }
+  }
+
+  private def extensionStats(ext: Defn.ExtensionGroup): List[Stat] = ext.body match {
+    case block: Term.Block => block.stats
+    case stat              => List(stat)
+  }
+
+  private def patchExtension(
+      original: Defn.ExtensionGroup,
+      generated: Defn.ExtensionGroup,
+      generatedStats: List[Stat]
+  ): List[Patch] = {
+    val groups1 = original.paramClauseGroup.toList
+    val groups2 = generated.paramClauseGroup.toList
+    val stats = extensionStats(original)
+    val statsPatches = patchStats(original.tokens.last, true, stats, generatedStats)
+    // an inline extension has one def, so at most one generated def is merged into it
+    val hasNewStats = generatedStats.size > 1 ||
+      defMatchStrategy == DefMatchStrategy.BySignature && generatedStats.map(statKey) != stats.map(statKey)
+    // `extension (s: String) def a = 1` needs braces to have more than one member
+    val isInline = original.body.is[Defn.Def] &&
+      groups1.flatMap(_.paramClauses).lastOption.exists(_.pos.endLine == original.body.pos.startLine)
+    val newStatsPatches =
+      if (isInline && hasNewStats)
+        Patch.addLeft(original.body.tokens.head, "{\n") +: statsPatches :+
+          Patch.addRight(original.body.tokens.last, "\n}")
+      else statsPatches
+    patchParamClauseGroups(groups1, groups2) ++ newStatsPatches
   }
 
   /** Updates type arguments of the matching parent types and adds the missing ones. */
@@ -1012,25 +1101,34 @@ class SourceMerger(
     val clauses1 = defParamClauses(d1)
     val clauses2 = defParamClauses(d2)
     Option.when(clauses1.size == clauses2.size) {
-      val originalParams = clauses1.flatMap(_.values)
-      def annots(clause: Term.ParamClause): List[List[String]] =
-        clause.values.map(_.mods.filter(_.is[Mod.Annot]).map(_.structure))
-      val clausePatches = clauses1.zip(clauses2).flatMap { case (clause1, generatedClause) =>
-        val clause2 = mergeParamAnnots(originalParams, generatedClause)
-        // whitespace in annotation arguments is significant
-        val isChanged = normalizedSyntax(clause1) != normalizedSyntax(clause2) || annots(clause1) != annots(clause2)
-        Option.when(isChanged)(Patch.replaceTree(clause1, clause2.syntax))
-      }
-      val typeParamPatches = d1.paramClauseGroups.zip(d2.paramClauseGroups).flatMap { case (group1, group2) =>
-        patchTypeParamAnnots(group1.tparamClause, group2.tparamClause)
-      }
       val returnTypePatches = (d1.decltpe, d2.decltpe) match {
         case (Some(tpe1), Some(tpe2)) if normalizedSyntax(tpe1) != normalizedSyntax(tpe2) =>
           List(Patch.replaceTree(tpe1, tpe2.syntax))
         case _ => List.empty
       }
-      typeParamPatches ++ clausePatches ++ returnTypePatches
+      patchParamClauseGroups(d1.paramClauseGroups, d2.paramClauseGroups) ++ returnTypePatches
     }
+  }
+
+  private def patchParamClauseGroups(
+      original: List[Member.ParamClauseGroup],
+      generated: List[Member.ParamClauseGroup]
+  ): List[Patch] = {
+    val clauses1 = original.flatMap(_.paramClauses)
+    val clauses2 = generated.flatMap(_.paramClauses)
+    val originalParams = clauses1.flatMap(_.values)
+    def annots(clause: Term.ParamClause): List[List[String]] =
+      clause.values.map(_.mods.filter(_.is[Mod.Annot]).map(_.structure))
+    val clausePatches = clauses1.zip(clauses2).flatMap { case (clause1, generatedClause) =>
+      val clause2 = mergeParamAnnots(originalParams, generatedClause)
+      // whitespace in annotation arguments is significant
+      val isChanged = normalizedSyntax(clause1) != normalizedSyntax(clause2) || annots(clause1) != annots(clause2)
+      Option.when(isChanged)(Patch.replaceTree(clause1, clause2.syntax))
+    }
+    val typeParamPatches = original.zip(generated).flatMap { case (group1, group2) =>
+      patchTypeParamAnnots(group1.tparamClause, group2.tparamClause)
+    }
+    typeParamPatches ++ clausePatches
   }
 
   private def toUniqueMap[T <: Tree](

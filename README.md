@@ -27,6 +27,8 @@ You tell it what *source code* should be contained in a *particular file*, and t
 The merge looks roughly as follows:
 - same-named `class` -> merge their contents
 - same-named `object` -> merge their contents
+- same-named `package object` -> merge their contents
+- `extension` with the same param types and at least one common method -> merge their contents
 - same-named `enum` -> overwrite it completely
 - same-named `type` -> overwrite it completely
 - same-named `val`/`var` -> overwrite it completely

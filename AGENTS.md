@@ -34,7 +34,8 @@
 The merger builds Scalafix `Patch` operations (replace, add, addGlobalImport) and applies them via `PatchInternals.tokenPatchApply` to rewrite the *original* token stream. It is **not** string-based — it's structural/AST-level.
 
 Merge rules:
-- `class`/`object`/`trait` — merge member bodies recursively; add missing modifiers and parent types (when the user already has parents, a missing first generated parent is not added, it could be a replaced superclass)
+- `extension` — match by param types and at least one common method name; merge members
+- `class`/`object`/`package object`/`trait` — merge member bodies recursively; add missing modifiers and parent types (when the user already has parents, a missing first generated parent is not added, it could be a replaced superclass)
 - annotations (on definitions, params, type params, enum cases) — match by type; overwrite generated arguments (by name or position), keep the others, also when the definition itself is overwritten; repeated annotations match only as a whole
 - abstract `def`/`val`/`var`/`type` — match like the concrete ones; overwrite
 - secondary constructor — match by param types; keep (or overwrite if `mergeDefBodies=false`)
