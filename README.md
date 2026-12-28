@@ -30,11 +30,33 @@ The merge looks roughly as follows:
 - same-named `enum` -> overwrite it completely
 - same-named `type` -> overwrite it completely
 - same-named `val`/`var` -> overwrite it completely
-- same-named `def` -> merge internally OR overwrite it completely (global flag)
+- same `def` -> merge internally OR overwrite it completely (`mergeDefBodies`)
+- `class`/`object`/`trait` modifiers and parent types are added if missing
+- annotations of a `class`/`object`/`trait` are merged by argument: the generated arguments are overwritten, the ones you added are kept
+- secondary constructors are matched by param types
 - `import` is added if a same one doesn't exist
 - `case`s are merged by their patterns
 - comments are not preserved
 - it ignores expressions when merging
+
+### Changed `def` signatures
+
+By default a `def` is matched by its name and param types, and then by its name only (if it is not overloaded).
+So when a param is added in the generated code, the existing `def` is updated.
+
+If you want to keep the old one, e.g. for binary compatibility, match only by signature.
+The changed `def` is then added as an overload:
+```scala
+SourceMerger(defMatchStrategy = DefMatchStrategy.BySignature)
+```
+
+### Different settings for different files
+
+Settings belong to a `SourceMerger`, so use one generator per group of files:
+```scala
+val modelsGenerator = RegenescaGenerator(SourceMerger(defMatchStrategy = DefMatchStrategy.BySignature))
+val clientsGenerator = RegenescaGenerator(SourceMerger(mergeDefBodies = false))
+```
 
 ## Adopters
 

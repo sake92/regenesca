@@ -26,7 +26,7 @@
 ### Key types
 
 - `RegenescaGenerator` — top-level orchestrator. Takes `SourceMerger`, calls `generate(Seq[GeneratedFileSource])`
-- `SourceMerger` — the merge engine. Accepts `mergeDefBodies: Boolean` (default `true`) and `ForComprehensionMergeStrategy` (default `PreserveUserExpressions`)
+- `SourceMerger` — the merge engine. Accepts `mergeDefBodies: Boolean` (default `true`), `ForComprehensionMergeStrategy` (default `PreserveUserExpressions`) and `DefMatchStrategy` (default `BySignatureOrName`)
 - `GeneratedFileSource(path: Path, source: Source)` — pairs a file path with a Scalameta `Source` AST
 
 ### How merging works
@@ -34,8 +34,10 @@
 The merger builds Scalafix `Patch` operations (replace, add, addGlobalImport) and applies them via `PatchInternals.tokenPatchApply` to rewrite the *original* token stream. It is **not** string-based — it's structural/AST-level.
 
 Merge rules:
-- `class`/`object`/`trait` — merge member bodies recursively
-- `def` — match by full signature; merge bodies (or overwrite if `mergeDefBodies=false`)
+- `class`/`object`/`trait` — merge member bodies recursively; add missing modifiers and parent types (when the user already has parents, a missing first generated parent is not added, it could be a replaced superclass)
+- annotations on `class`/`object`/`trait`/primary constructor — match by type; overwrite generated arguments (by name or position), keep the others; repeated annotations match only as a whole
+- secondary constructor — match by param types; keep (or overwrite if `mergeDefBodies=false`)
+- `def` — match by full signature, then by unique name (`DefMatchStrategy.BySignature` turns the latter off, so a changed signature is added as an overload); merge bodies (or overwrite if `mergeDefBodies=false`)
 - `val`/`var` — match by name; overwrite
 - `enum`/`type` — overwrite entirely
 - `given` — match by composite key; overwrite
